@@ -1,0 +1,109 @@
+// Engine: the one model instance of the process.
+//
+// Two implementations of this interface exist, chosen at build time:
+//   src/inference/engine.cpp         the old backend (llama.cpp, built from the qwen4exp branch); library `housho`
+//   src/inference/engine_native.cpp  the native CUDA engine of src/native, with its own tokenizer; library
+//                                    `housho_rt_native`, which links no llama.cpp or GGML code
+// The engine is not thread safe: only the scheduler thread decodes. Tokenisation and detokenisation are const and
+// may be called from any thread.
+#pragma once
+
+#include "housho/types.h"
+
+#include <map>
+#include <string>
+#include <vector>
+
+struct llama_model;
+struct llama_context;
+struct llama_vocab;
+
+namespace housho {
+
+struct EngineConfig {
+    std::string model_path;
+    int  n_ctx        = 65536;   // KV cells: shared by all sequences when kv_unified, split evenly otherwise
+    int  n_batch      = 2048;    // most tokens accepted by one decode call
+    int  n_ubatch     = 512;     // most tokens of one physical forward pass
+    int  n_seq_max    = 64;      // most live sequences (agents plus parked prefix snapshots)
+    bool kv_unified   = true;    // one attention buffer for all sequences: forks share KV cells by reference
+    int  n_gpu_layers = 999;
+    int  n_threads    = 8;
+    bool quiet        = true;    // drop backend log lines below warning level
+};
+
+class Engine {
+public:
+    explicit Engine(const EngineConfig & cfg);
+    ~Engine();
+    Engine(const Engine &) = delete;
+    Engine & operator=(const Engine &) = delete;
+
+    const EngineConfig & config() const { return cfg_; }
+    int n_vocab() const { return n_vocab_; }
+    int n_ctx_seq() const;                       // cells one sequence may use
+    bool is_eog(Token t) const;
+
+    std::vector<Token> tokenize(const std::string & text, bool add_special = false, bool parse_special = true) const;
+    std::string piece(Token t, bool special = true) const;
+    std::string detokenize(const std::vector<Token> & toks, bool special = true) const;
+
+    // ---- decode (scheduler thread only) ----
+    struct Item {
+        Token   token;
+        int32_t pos;
+        int32_t seq;
+        bool    want_logits;
+    };
+    // Returns 0 on success, 1 when no KV slot was found (state unchanged), <0 on error.
+    int decode(const std::vector<Item> & items);
+    // Logits of the i-th item of the last decode (must have had want_logits).
+    const float * logits(int i) const;
+    // Greedy choice of the i-th item of the last decode when the backend computed it itself (the native engine
+    // does, on the GPU, so that greedy decoding reads no logits back); -1 otherwise.
+    Token argmax(int i) const;
+    // Sampling candidates of the i-th item of the last decode: at least the k largest logits with their token ids,
+    // in no particular order. False when the backend cannot provide them (use logits()). Call from one thread at a
+    // time until it has returned once for the step; afterwards it only reads.
+    bool candidates(int i, int k, std::vector<Token> * ids, std::vector<float> * vals) const;
+
+    // ---- sequence memory (scheduler thread only) ----
+    void seq_copy(int src, int dst);             // dst becomes a copy of src (attention KV, indexer keys, recurrent state)
+    void seq_remove(int seq);
+    int  seq_pos_max(int seq) const;
+    size_t seq_state_bytes(int seq) const;
+    // Positions the shared KV pool can still take (scheduler thread); a very large number when the backend has no
+    // such pool.
+    int64_t kv_free_positions() const;
+    // Whether the sequences can be on the GPU together after new_positions[i] more positions of seqs[i] (native
+    // engine: exact, counting what evicting other sequences to the host tier would free; otherwise true).
+    bool kv_fits(const std::vector<int> & seqs, const std::vector<int> & new_positions) const;
+    bool kv_tiered() const;                  // positional pages can go to host memory and come back
+    void prefetch(int seq);                  // native engine with a host tier: bring a sequence's state back ahead of its step
+    // What moved between the GPU and the host tier for one sequence slot, cumulative since the engine started
+    // (never reset: take differences). Zeros when the backend has no host tier. Measurement only.
+    struct SeqTier {
+        long kv_evictions = 0, kv_restores = 0, kv_pages_to_host = 0, kv_pages_to_gpu = 0, state_evictions = 0, state_reloads = 0;
+    };
+    SeqTier seq_tier(int seq) const;
+    void tier_unit_bytes(size_t * kv_page, size_t * state) const;   // bytes of one positional page and of one recurrent state
+    std::string memory_report() const;       // JSON: host tier counters (native engine)       // serialized size of one sequence's state
+
+    std::map<std::string, size_t> memory_breakdown() const;   // backend buffers by device, bytes
+
+    llama_context * raw_context() { return ctx_; }
+    const llama_model * raw_model() const { return model_; }
+
+private:
+    EngineConfig cfg_;
+    llama_model * model_ = nullptr;
+    llama_context * ctx_ = nullptr;
+    const llama_vocab * vocab_ = nullptr;
+    int n_vocab_ = 0;
+    struct Batch;
+    Batch * batch_ = nullptr;
+    struct Native;
+    Native * native_ = nullptr;
+};
+
+}  // namespace housho

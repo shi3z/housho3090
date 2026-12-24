@@ -1,0 +1,22 @@
+# Muse Glimmer 1.5 (IQ4_XS), /home/shi3z/models/muse/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ4_XS.gguf
+# weights 14.59 GiB, kv pool 901 pages (57664 positions), GPU free after load 5.38 GiB
+
+prompt evaluation (one sequence, chunks of 512, output of the last token only)
+  tokens    seconds      tok/s
+     128      0.339      377.1
+     512      1.264      405.2
+    2048      5.716      358.3
+    3000      8.861      338.6
+
+decoding (greedy, one token per sequence per step; sequences forked from one prompt)
+sequences  context    ms/step  tok/s total tok/s each
+        1      512      33.71         29.7       29.7
+        2      512      45.87         43.6       21.8
+        4      512      77.10         51.9       13.0
+        8      512      75.93        105.4       13.2
+       16      512      81.45        196.5       12.3
+        1     3000      35.42         28.2       28.2
+        2     3000      49.32         40.6       20.3
+        4     3000      83.78         47.7       11.9
+        8     3000      88.84         90.0       11.3
+       16     3000      96.31        166.1       10.4

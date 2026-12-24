@@ -1,0 +1,278 @@
+// Scheduler: continuous batching over one Engine, plus the logical execution contexts that agents run in.
+//
+// A context (CtxId) is a lightweight logical sequence: its token history, its place in the backend's sequence
+// memory and, while it is generating, one job. Contexts never own a model. Every decode call of the process is made
+// by the scheduler thread, which packs the next token of every decoding context and chunks of every prefilling
+// context into one batch.
+//
+// Prefix sharing. The token history of a context is a chain of reference-counted spans. fork() makes the child point
+// at the parent's chain and asks the backend to copy the sequence: with a unified KV buffer that copy only tags the
+// existing attention cells and the recurrent tail state with one more sequence id, so no KV data moves and none is
+// duplicated. After the fork, each side appends to spans of its own (copy on write at token granularity). Recurrent
+// layers have a state only at the tail of a sequence, so a shared prefix is always a whole history up to a fork
+// point, never an arbitrary sub-range; parked snapshots keep such fork points alive for later prompts.
+#pragma once
+
+#include "housho/engine.h"
+#include "housho/types.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <set>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace housho {
+
+enum class StopReason { None, Eog, MaxTokens, StopToken, Callback, ForcedEnd, Cancelled, Error };
+const char * to_string(StopReason r);
+
+struct StepCapture {             // top-k logits of one generated position (tests and memory research)
+    std::vector<Token> ids;
+    std::vector<float> logits;
+};
+
+struct GenParams {
+    int      max_tokens  = 256;
+    float    temperature = 0.0f;     // 0: greedy
+    float    top_p       = 1.0f;
+    int      top_k       = 64;       // candidates kept before top_p when temperature > 0
+    uint64_t seed        = 0;         // each job has its own generator, seeded with this
+    // Continue a generation that was stopped on this context (callback or token limit) as if it had not been:
+    // the sampler's generator goes on from where it stood. With an empty prompt nothing is evaluated again; the
+    // attention cache and the recurrent state are the context's own and are simply still there.
+    bool  resume_sampler = false;
+    float    repeat_penalty = 1.0f;  // > 1: logits of tokens among the last repeat_last_n of the context are divided
+    int      repeat_last_n  = 64;    //      by it when positive, multiplied when negative (applied before top_k)
+    bool     ignore_eog  = false;    // benchmarks: keep generating through end-of-turn tokens
+    int      priority    = 0;        // larger is served first when prefill room is short
+    std::vector<Token> stop_tokens;
+    std::vector<Token> forced;       // teacher forcing: emit these tokens instead of sampling
+    int      capture_topk = 0;       // > 0: keep the k largest logits of every position; < 0: keep all logits (ids empty)
+    int      cache_prefix = 0;       // park a reusable snapshot after this many tokens of the prompt (0: none)
+    std::function<bool(Token)> on_token;   // scheduler thread; return false to stop
+    std::function<void()> on_scheduled;    // scheduler thread; the job entered a batch for the first time
+};
+
+struct GenResult {
+    std::vector<Token> tokens;
+    StopReason reason = StopReason::None;
+    std::string error;
+    int    n_prompt        = 0;      // prompt tokens of this call
+    int    n_prompt_cached = 0;      // of which were served by a parked prefix snapshot
+    double t_queue   = 0;            // submit -> first batch that carried this job
+    double ttft      = 0;            // submit -> first generated token
+    double t_total   = 0;            // submit -> done
+    std::vector<float> itl_ms;       // inter-token latencies after the first token
+    std::vector<StepCapture> capture;
+};
+
+struct SchedConfig {
+    int sample_threads = 8;          // threads that scan logits after a step
+    int defrag_after = 6;            // move a sequence to close an id gap once it has lasted this many steps (0: never)
+    int  prefill_chunk    = 256;     // prefill tokens admitted per step while any context is decoding
+    float target_step_ms  = 0;       // > 0: with contexts decoding, admit only as many prompt rows as keep a step near this
+    int  prefill_min      = 32;      // ... but at least this many per step
+    int  prefill_max      = 0;       // cap on prefill tokens per step even when nothing decodes (0: n_batch)
+    int  max_snapshots    = 16;      // parked prefix snapshots kept before LRU eviction
+    int  kv_reserve       = 64;      // cells kept free in the unified buffer
+    // Positions of generation counted in a job's memory commitment beside what is left of its prompt (see step()).
+    // Negative: all of max_tokens. That makes every admitted job finishable without a host tier, but it holds
+    // prompts back on an upper bound that is seldom reached (a turn may ask for 20,000 tokens and use 500), so the
+    // default counts a little: a pool that generation then really fills ends in explicit errors, not in a wait.
+    int  kv_commit_gen    = 256;
+    bool trace            = false;   // keep one record per step (benchmarks)
+    // Dynamic admission. A job is admitted when fewer than the current width are running, in priority order, and
+    // then runs to its end; the others wait outside the batch. max_active fixes the width (0: no fixed limit).
+    // target_itl_ms > 0 makes the width adaptive: the scheduler fits step time = a + b * width from its own steps
+    // and admits as many jobs as keep one step (the time between two tokens of an agent) under the target.
+    int   max_active     = 0;
+    float target_itl_ms  = 0;
+    // Deterministic mode (verification, not production). Every forward pass carries one context only: a single
+    // token when it decodes, or a prefill chunk cut at fixed absolute positions (multiples of prefill_chunk and the
+    // snapshot boundary). The arithmetic of a context then does not depend on what else is running, so its logits
+    // must be bit-identical to the same operations run alone; any difference is a state-management bug (KV copy,
+    // relocation, snapshot, recurrent state) and not floating-point ordering. Throughput is that of one stream.
+    bool  deterministic  = false;
+    // How a step's prefill room is divided among the contexts that wait for it.
+    //   0 (default): equal shares. Every waiting prompt advances a little each step.
+    //   1: shortest remaining first, whole room in that order; a context that has waited longer than
+    //      prefill_age_s goes first regardless. Prompts finish one after the other, so their contexts start
+    //      generating earlier and the evaluated runs are long. Results per context do not depend on the policy.
+    int   prefill_policy = 0;
+    float prefill_age_s  = 60;
+};
+
+// Where a context lives, for the agent control block.
+struct CtxInfo {
+    bool   valid = false;
+    int    seq = -1;                 // backend sequence (KV stream and recurrent state slot)
+    int    length = 0;               // tokens of the logical history
+    int    evaluated = 0;            // of which are in the KV stream
+    int    shared = 0;               // tokens of the history that other contexts or snapshots also reference
+    size_t state_bytes = 0;          // serialized size of the sequence state (KV, indexer keys, recurrent state)
+    bool   has_job = false, admitted = false, decoding = false, paused = false;
+};
+
+struct StepRecord {
+    double t;                        // seconds since scheduler start, at step end
+    float  dur_ms;
+    int    n_decode;
+    int    n_prefill;
+    float  post_ms = 0;              // sampling and bookkeeping after the forward pass
+    int    n_runs = 1;               // runs of consecutive sequence ids in the batch (each is a forward pass)
+};
+
+struct Stats {
+    uint64_t steps = 0;
+    uint64_t decode_tokens = 0;      // generated tokens
+    uint64_t prefill_tokens = 0;     // prompt tokens evaluated
+    uint64_t cached_tokens = 0;      // prompt tokens served from prefix snapshots or forks
+    uint64_t forks = 0;
+    uint64_t snapshot_hits = 0, snapshot_misses = 0, snapshot_evictions = 0;
+    int      width = 0;              // admission width in force (0: unlimited)
+    int      waiting_jobs = 0;       // jobs held outside the batch by admission control
+    double   fit_a_ms = 0, fit_b_ms = 0;   // fitted step time = a + b * decoding agents
+    uint64_t runs = 0;               // sum over steps of the runs of consecutive sequence ids (1 per step is ideal)
+    uint64_t relocations = 0;        // sequences moved to another id to close a gap
+    double   relocation_s = 0;
+    double   busy_s = 0;             // time inside decode calls
+    uint64_t prefill_rows = 0;       // prompt rows evaluated in steps
+    uint64_t decode_steps = 0;       // steps that carried at least one decoding context
+    double   decode_step_s = 0;      // their time: mean inter-token latency under load = decode_step_s / decode_steps
+    double   batch_time_s = 0;       // sum over steps of decoding agents x step time (average batch = this / busy_s)
+    int64_t  kv_free = 0;            // positions the backend's KV pool can still take (after the last step)
+    uint64_t mem_waits = 0;          // times a context was set aside because the KV pool was full (it resumes later)
+    int      mem_waiting = 0;        // contexts set aside right now
+    uint64_t mem_defers = 0;         // times a prompt was held back before its first token because the pool could not hold all of it
+    int      mem_deferred = 0;       // prompts held back right now
+    int      live_contexts = 0;      // excluding parked snapshots
+    int      parked_snapshots = 0;
+    int64_t  cells_unique = 0;       // KV cells in use (tokens held by at least one context)
+    int64_t  cells_logical = 0;      // sum of context lengths (what independent caches would hold)
+};
+
+// Measured cost of the contexts of one owner (an agent, a branch, a probe). The scheduler is the only writer; any
+// thread may read. Counters only: nothing is scheduled by them. Every token of the process passes through the
+// scheduler, so these do not depend on the owner ending in an orderly way.
+struct Account {
+    std::atomic<uint64_t> decode_tokens{0};          // tokens generated
+    std::atomic<uint64_t> prefill_tokens{0};         // prompt tokens evaluated
+    std::atomic<uint64_t> cached_tokens{0};          // prompt tokens served by a parked prefix snapshot
+    std::atomic<uint64_t> forks{0};                  // contexts received by fork
+    std::atomic<uint64_t> fork_inherited_tokens{0};  // their history at the fork (no prefill)
+    std::atomic<uint64_t> steps{0};                  // forward passes the owner had rows in
+    std::atomic<uint64_t> rows{0};                   // its rows in them (prompt rows and one per generated token)
+    // GPU time. gpu_step_ns: duration of the forward passes the owner took part in, each counted once and in full.
+    // That is measured, and owners that share a pass each count all of it (the sum over owners exceeds the busy
+    // time). gpu_row_share_ns divides each pass among its owners by rows: an attribution rule, not a measurement.
+    std::atomic<uint64_t> gpu_step_ns{0}, gpu_row_share_ns{0};
+    std::atomic<uint64_t> mem_waits{0}, mem_defers{0};
+    std::atomic<uint64_t> kv_evictions{0}, kv_restores{0}, kv_pages_to_host{0}, kv_pages_to_gpu{0};   // host tier, positional pages
+    std::atomic<uint64_t> state_evictions{0}, state_reloads{0};                                       // host tier, recurrent state
+    std::atomic<int64_t>  first_step_unix_ms{0}, last_step_unix_ms{0};
+    // Set before the account is used and not changed afterwards: an account for the whole of something (a session)
+    // that this one is a part of. Only its steps and gpu_step_ns are written through here, each pass counted once
+    // however many of its parts were in it; everything else of the whole is the sum of its parts.
+    std::shared_ptr<Account> group;
+};
+
+class Scheduler {
+public:
+    Scheduler(Engine & engine, const SchedConfig & cfg = {});
+    ~Scheduler();
+
+    // New empty context, or a fork of `parent` (same logical history, shared prefix memory).
+    // create, release, generate, cancel and resume never wait for the scheduler: they are queued and applied in call
+    // order at the next step boundary, so spawning many agents costs one boundary, not one per agent.
+    // Callbacks run on the scheduler thread and may call these, but not the waiting calls (pause, length, history,
+    // stats).
+    CtxId create(CtxId parent = -1);
+    // Whose account the context's cost is counted in from now on. A fork starts in its parent's account; what the
+    // fork itself was counted for (forks, fork_inherited_tokens) moves with the context.
+    // fork_moves: the record of the fork that made the context goes to the new account (a context received by fork).
+    // False when a finished branch's context is taken over: the fork stays in the branch's account.
+    void  set_account(CtxId id, std::shared_ptr<Account> acct, bool fork_moves = true);
+    void  release(CtxId id);
+
+    // Append `prompt` to the context and generate. One job per context at a time.
+    std::shared_future<GenResult> generate(CtxId id, std::vector<Token> prompt, GenParams params = {});
+
+    void cancel(CtxId id);
+    void pause(CtxId id);
+    void resume(CtxId id);
+
+    int length(CtxId id);                       // tokens of the logical history (evaluated + pending)
+    CtxInfo info(CtxId id, bool with_state_bytes = false);
+    std::vector<Token> history(CtxId id);       // the logical history itself
+
+    Stats stats();
+    std::vector<StepRecord> drain_trace();
+    Engine & engine() { return eng_; }
+    uint64_t generated() const { return generated_.load(std::memory_order_relaxed); }   // lock-free, for telemetry
+
+private:
+    struct Span;
+    struct Job;
+    struct Ctx;
+    struct Snapshot;
+
+    template <class F> auto call(F && f) -> decltype(f());   // run on the scheduler thread and wait
+    void post(std::function<void()> f);                      // run on the scheduler thread, do not wait
+    void loop();
+    bool step();
+    void finish(Ctx & c, StopReason why, const std::string & err = "");
+    void on_logits(Ctx & c, const float * logits, Token presampled = -1);
+    void append(Ctx & c, Token t);
+    int  alloc_seq();
+    bool evict_snapshot();
+    void park_snapshot(Ctx & c);
+    bool try_reuse(Ctx & c, const std::vector<Token> & prompt);
+    void tier_flush(Ctx & c);                // add what the host tier did to the context's sequence since the last call to its account
+    std::vector<Token> collect(const Ctx & c) const;
+    Ctx & at(CtxId id);
+
+    Engine & eng_;
+    SchedConfig cfg_;
+    std::thread thread_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> cmds_;
+    bool stop_ = false;
+
+    // scheduler thread only
+    std::unordered_map<CtxId, std::unique_ptr<Ctx>> ctxs_;
+    std::vector<std::unique_ptr<Snapshot>> snaps_;
+    std::set<int> free_seqs_;        // contexts take the lowest id, parked snapshots the highest
+    // A sequence that was the source of a copy is only removed after the next forward pass has run: the backend
+    // applies copies lazily, and a source removed before that leaves the copy incomplete.
+    std::atomic<uint64_t> generated_{0};
+    double fit_n_ = 0, fit_sx_ = 0, fit_sy_ = 0, fit_sxx_ = 0, fit_sxy_ = 0;   // decayed sums for the step-time fit
+    int current_width() const;
+    std::vector<int> pending_rm_;
+    bool copies_pending_ = false;
+    void copy_seq(int src, int dst);
+    void drop_seq(int seq);
+    void flush_removals();
+    int frag_steps_ = 0;             // consecutive steps whose active sequences were not one run of ids
+    void defragment();
+    std::atomic<CtxId> next_id_{1};
+    double row_ms_ = 0;                     // smoothed time per row of a step
+    uint64_t tick_ = 0;
+    std::shared_ptr<std::atomic<int64_t>> cells_;
+    Clock::time_point t0_;
+    Stats st_;
+
+    std::mutex trace_mu_;
+    std::vector<StepRecord> trace_;
+};
+
+}  // namespace housho
