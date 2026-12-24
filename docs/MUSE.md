@@ -53,8 +53,8 @@ the last digits.
 
 | | first version | now |
 |---|---|---|
-| prompt evaluation, 512 tokens | 65.7 tok/s | 785 tok/s |
-| decode, 1 sequence | 21.3 tok/s | 36.5 tok/s |
+| prompt evaluation, 512 tokens | 65.7 tok/s | 783 tok/s |
+| decode, 1 sequence | 21.3 tok/s | 36.7 tok/s |
 | decode, 16 sequences (total) | 57.2 tok/s | 311 tok/s |
 
 Bandwidth bound for one sequence is about 16.6 ms per token (880 GB/s measured); the engine takes 27 ms.

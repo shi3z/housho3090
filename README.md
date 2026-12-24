@@ -1,5 +1,27 @@
 # HOUSHO (鳳翔)
 
+## Benchmark: RTX 3090 (24 GB) with Muse Glimmer 1.5 30B (IQ4_XS)
+
+Measured with `native_muse_bench` (greedy, sequences forked from one prompt; raw output in
+[docs/muse-bench-v14.txt](docs/muse-bench-v14.txt)).
+
+| | first version | now |
+|---|---|---|
+| prompt evaluation, 512 tokens | 65.7 tok/s | **783 tok/s** |
+| decode, 1 sequence | 21.3 tok/s | **36.7 tok/s** |
+| decode, 16 sequences (total) | 57.2 tok/s | **311 tok/s** |
+
+| prompt tokens | 128 | 512 | 2048 |
+|---|---|---|---|
+| tok/s | 681 | 783 | 623 |
+
+| sequences (decode) | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| total tok/s, context 512 | 36.7 | 62.2 | 111.3 | 190.7 | 311.2 |
+| total tok/s, context 3000 | 34.5 | 56.9 | 94.4 | 146.6 | 242.5 |
+
+Greedy output is identical to llama.cpp on a 14-token and a 2939-token prompt. Details: [docs/MUSE.md](docs/MUSE.md).
+
 > **This tree now runs Muse Glimmer 1.5 30B on an RTX 3090.** See [docs/MUSE.md](docs/MUSE.md). The text below and many
 > documents under `docs/` describe the earlier Qwen3.8 Flash Next engine on an A100; that engine was removed.
 
