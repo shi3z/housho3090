@@ -1,0 +1,14 @@
+[Unit]
+Description=HOUSHO Web UI (Muse Glimmer 1.5) on the Tailscale address
+After=network-online.target tailscaled.service
+
+[Service]
+Environment=HOUSHO_SERVE=/home/shi3z/housho3090/build-native/housho-serve
+WorkingDirectory=/home/shi3z/housho3090/webui
+ExecStart=/usr/bin/python3 -I /home/shi3z/housho3090/webui/webui.py --host tailnet --port 7860
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

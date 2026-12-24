@@ -12,6 +12,14 @@ list_dir, grep, finish) and the page are the same; the backend is this repositor
 `HOUSHO_SERVE` (binary) and `HOUSHO_MODEL` (GGUF) override the default paths. Only one process can hold the model on a
 24 GB card, so stop other `housho-serve` instances first, or point `--housho-port` at the running one.
 
+## Over Tailscale
+
+`./webui/webui.py --host tailnet` listens on the machine's Tailscale address only (not the LAN) and asks for a token,
+because the agent can run shell commands. The token is made once and kept in `~/.config/housho-webui-token`; open
+`http://<tailscale address>:7860/?token=<token>` once per browser, a cookie remembers it. As a service:
+`systemctl --user enable --now housho-webui` (unit in `webui/housho-webui.service`; `loginctl enable-linger` keeps it
+after logout). The service holds the GPU (18 GB) while it runs.
+
 Differences from the Mac version
 
 - `housho-serve` does not stream, so a round appears when it is complete (reasoning, text, tool calls together).

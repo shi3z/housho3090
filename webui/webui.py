@@ -8,6 +8,7 @@ repository's housho-serve (OpenAI-compatible /v1/chat/completions) instead of mu
 Usage:
     ./webui.py                       # reuse housho-serve on :8000 or start it; UI on 0.0.0.0:7860
     ./webui.py --port 8080 --host 127.0.0.1
+    ./webui.py --host tailnet        # only on the Tailscale address, with a token (the agent has a shell)
     ./webui.py --housho-port 8001    # a server that is already running there
     HOUSHO_SERVE=/path/housho-serve HOUSHO_MODEL=/path/model.gguf ./webui.py
 
@@ -757,8 +758,35 @@ class WebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content.encode())
 
+    token = None   # when set, every request needs it (cookie, or ?token= once)
+
+    def _authorized(self) -> bool:
+        if not self.token:
+            return True
+        import hmac
+        from urllib.parse import urlparse, parse_qs
+        cookie = self.headers.get("Cookie", "")
+        have = [c.split("=", 1)[1] for c in (x.strip() for x in cookie.split(";")) if c.startswith("hw=")]
+        q = parse_qs(urlparse(self.path).query).get("token", [])
+        if any(hmac.compare_digest(t, self.token) for t in have + q):
+            if q and not have:   # first visit with the link: remember it, drop the token from the address
+                self.send_response(302)
+                self.send_header("Set-Cookie", f"hw={self.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
+                self.send_header("Location", "/")
+                self.end_headers()
+                return False
+            return True
+        body = b"401: open the link with ?token=... (see the webui log)"
+        self.send_response(401)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body)
+        return False
+
     def do_GET(self):
-        if self.path == "/":
+        if not self._authorized():
+            return
+        if self.path.split("?")[0] == "/":
             self._html(HTML)
         elif self.path == "/info":
             self._json({
@@ -775,6 +803,8 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._authorized():
+            return
         if self.path == "/run":
             length = int(self.headers.get("Content-Length", 0))
             try:
@@ -828,7 +858,28 @@ def main():
     parser.add_argument("--housho-port", type=int, default=HOUSHO_PORT, help="housho-serve port")
     parser.add_argument("--ctx", type=int, default=CONTEXT, help="tokens per sequence when starting housho-serve")
     parser.add_argument("--seqs", type=int, default=3, help="sequences when starting housho-serve")
+    parser.add_argument("--token", default=os.environ.get("HOUSHO_WEBUI_TOKEN"),
+                        help="shared secret; with --host tailnet one is made and kept in ~/.config/housho-webui-token")
     args = parser.parse_args()
+
+    if args.host == "tailnet":
+        # only the Tailscale address: not the LAN, not the internet. The agent has a shell, so it asks for a token.
+        try:
+            args.host = subprocess.check_output(["tailscale", "ip", "-4"], text=True).split()[0]
+        except (OSError, subprocess.CalledProcessError, IndexError):
+            sys.exit("--host tailnet: tailscale is not running")
+        if not args.token:
+            path = os.path.expanduser("~/.config/housho-webui-token")
+            if os.path.exists(path):
+                args.token = open(path).read().strip()
+            else:
+                import secrets
+                args.token = secrets.token_urlsafe(24)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(args.token + "\n")
+    WebHandler.token = args.token or None
 
     server = HoushoServer(port=args.housho_port, context=args.ctx, seqs=args.seqs)
     server.start()
@@ -836,7 +887,10 @@ def main():
 
     httpd = ThreadingHTTPServer((args.host, args.port), WebHandler)
     httpd.daemon_threads = True
-    print(f"\n[webui] Running on http://{args.host}:{args.port}\n")
+    print(f"\n[webui] Running on http://{args.host}:{args.port}")
+    if args.token:
+        print(f"[webui] Open once: http://{args.host}:{args.port}/?token={args.token}")
+    print()
 
     try:
         httpd.serve_forever()
