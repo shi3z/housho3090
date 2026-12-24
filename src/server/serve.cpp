@@ -575,6 +575,12 @@ std::string muse_prompt(const json & messages, const json & tools, const std::st
     for (const auto & m : messages) {
         native::ChatMessage c;
         c.role = m.value("role", std::string("user"));
+        if (m.contains("content") && m["content"].is_array())
+            for (const auto & part : m["content"]) {
+                const std::string t = part.value("type", std::string());
+                if (t == "image_url" || t == "image" || t == "input_image" || t == "video" || t == "video_url" || t == "input_video")
+                    throw std::runtime_error("image and video input are not supported: this engine has no vision encoder yet");
+            }
         c.content = message_text(m);
         if (c.role == "tool") {
             const std::string id = m.value("tool_call_id", std::string());
