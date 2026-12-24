@@ -11,11 +11,12 @@ Usage:
     ./webui.py --housho-port 8001    # a server that is already running there
     HOUSHO_SERVE=/path/housho-serve HOUSHO_MODEL=/path/model.gguf ./webui.py
 
-Images can be attached in the UI (button, drag and drop, paste) and are sent as OpenAI image_url
-parts. housho-serve answers 400 until the engine has a vision encoder (see README.md).
+Images can be attached in the UI (button, drag and drop, paste) or opened by the agent (view_image); they are
+sent as OpenAI image_url parts to housho-serve, which needs the vision projector next to the model (README.md).
 """
 
 import argparse
+import base64
 import json
 import os
 import queue
@@ -38,7 +39,7 @@ from typing import Generator
 # ============================================================================
 
 HOUSHO_PORT = 8000
-CONTEXT = 8192            # tokens per sequence when this script starts housho-serve
+CONTEXT = 16384           # tokens per sequence when this script starts housho-serve (a picture takes up to ~600)
 DEFAULT_EFFORT = "medium"
 MAX_TOKENS = 8192         # thinking counts toward max_tokens in housho-serve
 
@@ -199,6 +200,7 @@ TOOLS = [
           path=_S, old_string=_S, new_string=_S, replace_all=_B),
     _tool("list_dir", "List directory", [], path=_S),
     _tool("grep", "Search with regex", ["pattern"], pattern=_S, path=_S, glob=_S),
+    _tool("view_image", "Look at an image file (png, jpg, gif, bmp). The picture is shown to you in the result", ["path"], path=_S),
     _tool("finish", "Complete task", ["report"], report=_S, needs_user=_B),
 ]
 
@@ -218,6 +220,8 @@ class ToolRunner:
             elif name == "edit_file":
                 return self._edit(args["path"], args["old_string"], args["new_string"],
                                   args.get("replace_all", False))
+            elif name == "view_image":
+                return self._view_image(args["path"])[0]
             elif name == "list_dir":
                 return self._list(args.get("path", "."))
             elif name == "grep":
@@ -282,6 +286,24 @@ class ToolRunner:
             f.write(src.replace(old, new, -1 if all else 1))
         return f"Edited {path} ({n if all else 1} replacement)"
 
+    IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tga")
+    MAX_IMAGE_BYTES = 12 * 1024 * 1024
+
+    def _view_image(self, path: str):
+        """(text, data URL or None)"""
+        full = self._path(path)
+        if not os.path.isfile(full):
+            return f"Error: no such file: {path}", None
+        if not full.lower().endswith(self.IMAGE_EXT):
+            return f"Error: not an image file ({', '.join(self.IMAGE_EXT)}): {path}", None
+        if os.path.getsize(full) > self.MAX_IMAGE_BYTES:
+            return f"Error: the file is larger than {self.MAX_IMAGE_BYTES // 2**20} MB", None
+        with open(full, "rb") as f:
+            raw = f.read()
+        mime = {"png": "image/png", "gif": "image/gif", "bmp": "image/bmp", "webp": "image/webp", "tga": "image/x-tga"}.get(
+            full.rsplit(".", 1)[-1].lower(), "image/jpeg")
+        return f"Image {path} ({len(raw)} bytes) is attached.", f"data:{mime};base64," + base64.b64encode(raw).decode()
+
     def _list(self, path: str) -> str:
         entries = []
         for e in sorted(os.listdir(self._path(path))):
@@ -314,7 +336,8 @@ Guidelines:
 - Plan briefly, then implement
 - Use grep/read_file before editing
 - Verify changes by running/testing
-- Call finish when done"""
+- Call finish when done
+- view_image shows you a picture file; look at screenshots or figures when it helps"""
 
 
 class Session:
@@ -344,7 +367,7 @@ class Session:
         else:
             content = task
         self.history.append({"role": "user", "content": content})
-        self.emit("user", {"content": task, "images": len(images)})
+        self.emit("user", {"content": task, "images": len(images), "urls": images})
 
         try:
             self._agent_loop()
@@ -358,6 +381,7 @@ class Session:
         for round_num in range(max_rounds):
             self.emit("thinking", {"round": round_num + 1})
 
+            self._prune_images()
             messages = [self.system_msg()] + self.history
             reasoning, content, calls = [], [], {}
             usage = {}
@@ -426,11 +450,37 @@ class Session:
                     return
 
                 self.emit("tool_call", {"name": name, "args": args})
-                result = self.tools.run(name, args)
+                if name == "view_image":
+                    try:
+                        result, url = self.tools._view_image(args.get("path", ""))
+                    except Exception as e:
+                        result, url = f"Error: {e}", None
+                    content = [{"type": "text", "text": result},
+                               {"type": "image_url", "image_url": {"url": url}}] if url else result
+                    if url:
+                        self.emit("image", {"url": url})
+                else:
+                    result = self.tools.run(name, args)
+                    content = result
                 self.emit("tool_result", {"name": name, "result": result[:500]})
-                self.history.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+                self.history.append({"role": "tool", "tool_call_id": tc["id"], "content": content})
 
         self.emit("max_rounds", {})
+
+    MAX_LIVE_IMAGES = 4
+
+    def _prune_images(self):
+        """Keep the newest pictures only: every picture costs about 600 positions of context in every round."""
+        live = 0
+        for msg in reversed(self.history):
+            c = msg.get("content")
+            if not isinstance(c, list):
+                continue
+            for i in range(len(c) - 1, -1, -1):
+                if c[i].get("type") == "image_url":
+                    live += 1
+                    if live > self.MAX_LIVE_IMAGES:
+                        c[i] = {"type": "text", "text": "[image omitted to save context]"}
 
     def stop(self):
         self.server.close_session(self.session_id)
@@ -580,7 +630,12 @@ function connect(sessionId) {
         switch(data.type) {
             case 'user':
                 addMessage('user').innerHTML = '<b>You:</b> ' + escapeHtml(data.content) +
-                    (data.images ? ' <i>(+' + data.images + ' image' + (data.images > 1 ? 's' : '') + ')</i>' : '');
+                    (data.urls && data.urls.length ? '<div class="thumbs">' + data.urls.map(u => '<div class="t"><img src="' + u + '"></div>').join('') + '</div>' : '');
+                break;
+            case 'image':
+                if (currentMsg) {
+                    currentMsg.innerHTML += '<div class="thumbs"><div class="t"><img src="' + data.url + '"></div></div>';
+                }
                 break;
             case 'thinking':
                 currentMsg = addMessage('assistant');
@@ -772,7 +827,7 @@ def main():
     parser.add_argument("--port", type=int, default=7860, help="Web UI port (default: 7860)")
     parser.add_argument("--housho-port", type=int, default=HOUSHO_PORT, help="housho-serve port")
     parser.add_argument("--ctx", type=int, default=CONTEXT, help="tokens per sequence when starting housho-serve")
-    parser.add_argument("--seqs", type=int, default=4, help="sequences when starting housho-serve")
+    parser.add_argument("--seqs", type=int, default=3, help="sequences when starting housho-serve")
     args = parser.parse_args()
 
     server = HoushoServer(port=args.housho_port, context=args.ctx, seqs=args.seqs)

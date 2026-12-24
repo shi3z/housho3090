@@ -48,6 +48,9 @@ class MuseGpu {
     // output; logits: [wanted][vocab], read back (large; for tests).
     void decode(const std::vector<int32_t> & tokens, const std::vector<int> & slots, const std::vector<char> & want, std::vector<int32_t> * argmax,
                 std::vector<float> * logits = nullptr);
+    // For the next decode() only: rows[i] (device pointer to n_embd float16 values, or nullptr) replaces the embedding of
+    // tokens[i]. Used for image embeddings.
+    void set_external_rows(std::vector<const void *> rows) { ext_rows_ = std::move(rows); }
     void fork(int src, int dst);   // dst must be empty
     void release(int slot);
     void read_logits(int row, float * dst);   // output row of the last decode
@@ -95,6 +98,8 @@ class MuseGpu {
     int * d_q8s_ = nullptr;
     struct F2 { float x, y; } * d_q8ds_ = nullptr;
     float *d_part_ = nullptr, *d_ffg_ = nullptr, *d_ffu_ = nullptr, *d_tmp_ = nullptr, *d_logits_ = nullptr, *d_out_rows_ = nullptr;
+    std::vector<const void *> ext_rows_;
+    const void ** d_ext_ = nullptr;
     int *d_tokens_ = nullptr, *d_slots_ = nullptr, *d_pos_ = nullptr, *d_want_ = nullptr, *d_argmax_ = nullptr, *d_cand_ = nullptr;
     std::vector<int32_t> cand_host_;
     int last_n_out_ = 0;

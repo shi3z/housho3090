@@ -364,6 +364,8 @@ std::string replace_all(std::string s, const std::string & from, const std::stri
 std::string esc(const std::string & v) {
     return replace_all(replace_all(replace_all(v, "<|", "< |"), "<image>", "< image>"), "<video>", "< video>");
 }
+// message text: like esc(), and the marker of an attached image becomes the placeholder token of the template
+std::string esc_content(const std::string & v) { return replace_all(esc(v), kImageMarker, "<|patch|>"); }
 std::string esc_header(const std::string & v) { return replace_all(replace_all(esc(v), "\r", " "), "\n", " "); }
 std::string esc_attr(const std::string & v) {
     std::string r = esc_header(v);
@@ -484,7 +486,7 @@ std::string render_chat(const std::vector<ChatMessage> & messages, const ChatOpt
     std::string instructions;
     size_t first = 0;
     if (messages[0].role == "system" || messages[0].role == "developer") {
-        instructions = esc(messages[0].content);
+        instructions = esc_content(messages[0].content);
         for (const char * w : {"Reasoning effort", "Reasoning Effort", "reasoning effort", "REASONING EFFORT"})
             instructions = replace_all(instructions, w, replace_all(replace_all(replace_all(w, "Effort", "Strength"), "effort", "strength"), "EFFORT", "STRENGTH"));
         first = 1;
@@ -506,17 +508,17 @@ std::string render_chat(const std::vector<ChatMessage> & messages, const ChatOpt
         const bool last = i + 1 == messages.size();
         const std::string end_token = (!last && messages[i + 1].role == m.role) ? "<|eom|>" : "<|eot|>";
         if (m.role == "system" || m.role == "developer") {
-            out += "<|start|>" + m.role + "<|message|>" + esc(m.content) + "<|eot|>";
+            out += "<|start|>" + m.role + "<|message|>" + esc_content(m.content) + "<|eot|>";
         } else if (m.role == "user") {
             out += "<|start|>user<|message|>";
             if (!m.timestamp.empty()) out += "[" + esc_header(m.timestamp) + "] ";
-            out += esc(m.content) + "<|eot|>";
+            out += esc_content(m.content) + "<|eot|>";
         } else if (m.role == "tool") {
             if (m.name.empty()) throw std::runtime_error("tool message has no name and no matching tool_call_id");
-            out += "<|start|>tool " + esc_header(m.name) + "<|message|><tool_output name=\"" + esc_attr(m.name) + "\">\n" + esc(m.content) + "\n</tool_output><|eot|>";
+            out += "<|start|>tool " + esc_header(m.name) + "<|message|><tool_output name=\"" + esc_attr(m.name) + "\">\n" + esc_content(m.content) + "\n</tool_output><|eot|>";
         } else if (m.role == "assistant") {
             if (!m.reasoning_content.empty()) out += "<|start|>assistant to=self<|message|>" + esc(m.reasoning_content) + "<|eom|>";
-            const std::string body = esc(m.content);
+            const std::string body = esc_content(m.content);
             if (!m.tool_calls.empty()) {
                 if (!body.empty()) out += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
                 for (size_t k = 0; k < m.tool_calls.size(); ++k) {

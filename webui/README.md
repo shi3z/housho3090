@@ -20,8 +20,28 @@ Differences from the Mac version
 
 ## Images
 
-The page attaches images (📎 button, drag and drop, paste), shrinks them to 1568 px, and sends them as OpenAI
-`image_url` parts. The model's chat template has the `<|patch|>` slot for them, but **this engine has no vision
-encoder yet**, and the GGUF in use contains none (no mmproj file). `housho-serve` therefore answers HTTP 400
-("image and video input are not supported") instead of silently dropping the image. Running images needs the
-Muse Glimmer vision projector (mmproj) and a ViT implementation in the CUDA engine.
+Muse Glimmer reads pictures. Attach them in the page (📎, drag and drop, paste) or let the agent open a file with the
+`view_image` tool; the newest 4 pictures stay in the conversation, older ones are replaced by a note.
+
+This needs the vision projector of the model next to the language model:
+
+```sh
+curl -L -o ~/models/muse/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf   # 1.7 GB
+```
+
+`housho-serve` loads `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` from the model's directory when it is there (`--mmproj FILE`
+to name it, `--mmproj none` to switch it off). Without it, a request with an image gets HTTP 400.
+
+How it works (all in this repository, no llama.cpp): `src/native/vision_image.cpp` decodes and resizes the picture
+(Lanczos, the grid of 28-pixel cells of the reference preprocessor, at most `HOUSHO_IMAGE_MAX_TOKENS` = 576 embeddings);
+`src/native/cuda/vision.cu` runs the 50-layer ViT of the projector (2-D RoPE, 32x32 windows, pixel shuffle, adapter) on
+tensor cores; the embeddings replace the token embeddings of the placeholder positions between `<|image_start|>` and
+`<|image_end|>`. Embeddings are cached by picture content (`HOUSHO_IMAGE_CACHE_MIB`, 512). VRAM: +1.7 GB for the weights.
+Speed on an RTX 3090: 0.3 s for a 616x476 picture (374 embeddings).
+
+Agreement with the llama.cpp projector (`tests/native_vision_check`, reference from `tests/tools/vision_ref_mtmd.cpp`):
+the residual stream matches to cosine 0.99999 after the first layers and 0.9995 on average after the 50th; the output
+embeddings have a mean cosine of 0.984 (a few tokens lower; both sides use different int8/float16 roundings in a stack
+that carries activations up to 2e5). Tested on a newspaper page (headlines, small print, photo are read correctly) and on
+a synthetic picture of four coloured quadrants.

@@ -57,6 +57,10 @@ struct ToolCall {
     std::vector<std::pair<std::string, std::string>> arguments;
 };
 
+// In the content of a message, this stands for one attached image (the template prints <|patch|> for it). Text the caller
+// does not control must not contain it.
+inline constexpr const char * kImageMarker = "\x01IMG\x02";
+
 struct ChatMessage {
     std::string role; // system | developer | user | assistant | tool
     std::string content;

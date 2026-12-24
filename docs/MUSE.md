@@ -66,3 +66,9 @@ for IQ3_S while decoding, a host tier for the KV pool.
 - `test_agent_native`: the word-reversal check of the parallel-worker test can fail when the model misspells
   the reversed word (a model error, not a runtime error).
 - Only one process can hold the model on a 24 GB card.
+
+## Image input
+
+The vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`) runs natively on the GPU: see
+[webui/README.md](../webui/README.md#images). `housho-serve` accepts OpenAI `image_url` parts (base64 data URLs) in user
+and tool messages; `native_vision_check` compares the encoder with llama.cpp's.

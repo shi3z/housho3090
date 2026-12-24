@@ -30,6 +30,7 @@ struct EngineConfig {
     int  n_gpu_layers = 999;
     int  n_threads    = 8;
     bool quiet        = true;    // drop backend log lines below warning level
+    std::string mmproj_path;     // vision projector of the model (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf); empty: no image input
 };
 
 class Engine {
@@ -47,6 +48,18 @@ public:
     std::vector<Token> tokenize(const std::string & text, bool add_special = false, bool parse_special = true) const;
     std::string piece(Token t, bool special = true) const;
     std::string detokenize(const std::vector<Token> & toks, bool special = true) const;
+
+    // ---- image input (native engine; the vision encoder is loaded when EngineConfig::mmproj_path is set) ----
+    bool vision_enabled() const;
+    // Decodes and encodes an image file (JPEG, PNG, ...) into at most max_tokens embeddings. Returns the tokens of the
+    // prompt for it: <|image_start|>, one placeholder per embedding, <|image_end|>. A placeholder is a Token of at least
+    // kImageTokenBase that stands for one embedding row; decode() reads the row instead of a token embedding. The same
+    // picture gives the same tokens, so a repeated prompt finds its keys in the cache. The caller owns one reference
+    // until release_image(). Thread safe. False with a reason in *err.
+    static constexpr Token kImageTokenBase = 0x40000000;
+    bool add_image(const uint8_t * bytes, size_t n, int max_tokens, std::vector<Token> * tokens, std::string * err);
+    void release_image(const std::vector<Token> & tokens);   // for the tokens add_image returned
+    int  image_tokens_max() const;                            // the default for max_tokens (HOUSHO_IMAGE_MAX_TOKENS)
 
     // ---- decode (scheduler thread only) ----
     struct Item {

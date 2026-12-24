@@ -29,6 +29,7 @@
 #include "housho/agent.h"
 #include "housho/engine.h"
 #include "housho/native/tokenizer.h"
+#include "housho/native/vision.h"
 #include "housho/telemetry.h"
 
 #include <httplib.h>
@@ -559,29 +560,40 @@ void run_session(Server & S, std::shared_ptr<Session> sp) {
     }
 }
 
-std::string message_text(const json & m) {
+// The text of a message. Each attached image (a data URL) is put into *images and stands in the text as the marker of
+// the chat template; text of the caller cannot contain the marker.
+std::string no_marker(std::string t) {
+    for (size_t at; (at = t.find(native::kImageMarker)) != std::string::npos;) t.erase(at, strlen(native::kImageMarker));
+    return t;
+}
+std::string message_text(const json & m, std::vector<std::string> * images) {
     std::string text;
-    if (m.contains("content") && m["content"].is_string()) text = m["content"].get<std::string>();
+    if (m.contains("content") && m["content"].is_string()) text = no_marker(m["content"].get<std::string>());
     else if (m.contains("content") && m["content"].is_array())
-        for (const auto & part : m["content"]) if (part.value("type", std::string()) == "text") text += part.value("text", std::string());
+        for (const auto & part : m["content"]) {
+            const std::string t = part.value("type", std::string());
+            if (t == "text" || t == "input_text" || t == "output_text") text += no_marker(part.value("text", std::string()));
+            else if (t == "image_url" || t == "input_image" || t == "image") {
+                std::string url;
+                if (part.contains("image_url") && part["image_url"].is_object()) url = part["image_url"].value("url", std::string());
+                else if (part.contains("image_url") && part["image_url"].is_string()) url = part["image_url"].get<std::string>();
+                else if (part.contains("url")) url = part.value("url", std::string());
+                images->push_back(url);
+                text += native::kImageMarker;
+            } else if (t == "video" || t == "video_url" || t == "input_video") throw std::runtime_error("video input is not supported");
+        }
     return text;
 }
 
 // OpenAI messages and tools -> the chat template of Muse Glimmer (src/native/tokenizer.cpp). `effort`: the model's
 // own scale (xhigh, high, medium, low); an OpenAI reasoning_effort is mapped onto it.
-std::string muse_prompt(const json & messages, const json & tools, const std::string & effort) {
+std::string muse_prompt(const json & messages, const json & tools, const std::string & effort, std::vector<std::string> * images) {
     std::vector<native::ChatMessage> ms;
     std::map<std::string, std::string> call_name;                   // tool_call_id -> function name
     for (const auto & m : messages) {
         native::ChatMessage c;
         c.role = m.value("role", std::string("user"));
-        if (m.contains("content") && m["content"].is_array())
-            for (const auto & part : m["content"]) {
-                const std::string t = part.value("type", std::string());
-                if (t == "image_url" || t == "image" || t == "input_image" || t == "video" || t == "video_url" || t == "input_video")
-                    throw std::runtime_error("image and video input are not supported: this engine has no vision encoder yet");
-            }
-        c.content = message_text(m);
+        c.content = message_text(m, images);
         if (c.role == "tool") {
             const std::string id = m.value("tool_call_id", std::string());
             c.name = m.contains("name") && m["name"].is_string() ? m["name"].get<std::string>() : call_name.count(id) ? call_name[id] : std::string();
@@ -682,6 +694,7 @@ int main(int argc, char ** argv) {
         else if (is("--prefill-policy")) sc.prefill_policy = atoi(argv[++i]);     // 0 equal shares, 1 shortest remaining first
         else if (is("--snapshots")) snapshots = atoi(argv[++i]);
         else if (is("--ledger-period")) ledger_period = atof(argv[++i]);     // seconds between ledger records of running sessions
+        else if (is("--mmproj")) ec.mmproj_path = argv[++i];
         else if (is("--experience")) experience_dir = argv[++i];     // directory of the experience store (shared by all sessions)
         else { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
@@ -689,6 +702,11 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "usage: %s --model <gguf> [--seqs N] [--ctx-per-seq N] [--host H] [--port P] [--data DIR]\n", argv[0]);
         return 2;
     }
+    if (ec.mmproj_path.empty()) {       // the projector next to the model, when there is one
+        const std::string dir = std::filesystem::path(ec.model_path).parent_path().string();
+        const std::string cand = (dir.empty() ? std::string(".") : dir) + "/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf";
+        if (std::filesystem::exists(cand)) ec.mmproj_path = cand;
+    } else if (ec.mmproj_path == "none") ec.mmproj_path.clear();
     ec.n_seq_max = seqs;
     ec.n_ctx = seqs * ctx_per_seq;
     sc.max_snapshots = snapshots;
@@ -1005,8 +1023,9 @@ int main(int argc, char ** argv) {
         std::string effort = o.value("reasoning_effort", std::string("low"));
         if (effort == "none" || effort == "minimal") effort = "low";
         std::string prompt;
+        std::vector<std::string> image_urls;
         try {
-            prompt = muse_prompt(o["messages"], tools, effort);
+            prompt = muse_prompt(o["messages"], tools, effort, &image_urls);
         } catch (const std::exception & e) {
             std::lock_guard<std::mutex> lk(S.mu);
             S.used--;
@@ -1027,9 +1046,42 @@ int main(int argc, char ** argv) {
         StopReason reason = StopReason::Eog;
         bool too_long = false;
         {
-            const std::vector<Token> toks = eng.tokenize(prompt);
+            std::vector<Token> toks = eng.tokenize(prompt);
+            // pictures: each <|patch|> of the prompt becomes <|image_start|>, one placeholder per embedding, <|image_end|>
+            struct Held {
+                Engine & e;
+                std::vector<std::vector<Token>> v;
+                ~Held() { for (const auto & t : v) e.release_image(t); }
+            } held{eng, {}};
+            std::string image_error;
+            if (!image_urls.empty()) {
+                const std::vector<Token> patch = eng.tokenize("<|patch|>");
+                size_t found = 0;
+                for (Token t : toks) found += patch.size() == 1 && t == patch[0];
+                if (patch.size() != 1 || found != image_urls.size()) image_error = "the prompt has " + std::to_string(found) + " image places for " + std::to_string(image_urls.size()) + " images";
+                for (const auto & url : image_urls) {
+                    if (!image_error.empty()) break;
+                    std::vector<uint8_t> bytes;
+                    if (!native::decode_data_url(url, &bytes)) { image_error = "an image must be a base64 data URL (data:image/png;base64,...)"; break; }
+                    std::vector<Token> it;
+                    if (!eng.add_image(bytes.data(), bytes.size(), 0, &it, &image_error)) break;
+                    held.v.push_back(std::move(it));
+                }
+                if (image_error.empty()) {
+                    std::vector<Token> out;
+                    size_t k = 0;
+                    for (Token t : toks) {
+                        if (t == patch[0]) out.insert(out.end(), held.v[k].begin(), held.v[k].end()), ++k;
+                        else out.push_back(t);
+                    }
+                    toks.swap(out);
+                }
+            }
             n_prompt = (int) toks.size();
-            if ((int) toks.size() + 16 > eng.n_ctx_seq()) {
+            if (!image_error.empty()) {
+                too_long = true;      // no generation: the answer is the error
+                bad(res, 400, "image input: " + image_error);
+            } else if ((int) toks.size() + 16 > eng.n_ctx_seq()) {
                 too_long = true;
                 bad(res, 400, "context_length_exceeded: the prompt has " + std::to_string(toks.size()) + " tokens, the limit is " + std::to_string(eng.n_ctx_seq()));
             } else {

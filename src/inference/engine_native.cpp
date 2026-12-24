@@ -17,7 +17,10 @@
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include "housho/native/cuda/vision.h"
 
 namespace housho {
 
@@ -34,6 +37,22 @@ struct Engine::Native {
     std::vector<int32_t> argmax;         // per output row
     mutable std::vector<std::vector<float>> logits; // per output row, read on demand
     std::vector<Token> eog;
+    // image input
+    std::unique_ptr<native::cuda::MuseVision> vision;
+    struct Image {
+        void * dev = nullptr;        // float16 [n][n_embd]
+        int n = 0, refs = 0;
+        int64_t first_row = 0;
+        uint64_t key = 0, last_use = 0;
+    };
+    std::mutex img_mu, enc_mu;
+    std::map<uint64_t, Image> images;            // key (content, size) -> image
+    std::map<int64_t, uint64_t> by_row;          // first row -> key
+    int64_t next_row = 0;
+    uint64_t use_clock = 0;
+    int max_image_tokens = 576;
+    size_t image_budget = 512ull << 20;
+    Token patch_tok = -1, start_tok = -1, end_tok = -1;
     explicit Native(const std::string & path) : gguf(path), tok(gguf) {}
 };
 
@@ -62,6 +81,13 @@ Engine::Engine(const EngineConfig & cfg) : cfg_(cfg) {
     const long budget_pages = (long) ((gib ? atof(gib) : 3.0) * 1024.0 / page_mib);
     o.kv_pages = (int) std::min<long>(((long) cfg.n_ctx + n.page_len - 1) / n.page_len + cfg.n_seq_max, budget_pages);
     n.gpu.reset(new MuseGpu(n.gguf, o));
+    if (!cfg.mmproj_path.empty()) {
+        n.vision.reset(new native::cuda::MuseVision(cfg.mmproj_path));
+        n.patch_tok = n.tok.id_of("<|patch|>"), n.start_tok = n.tok.id_of("<|image_start|>"), n.end_tok = n.tok.id_of("<|image_end|>");
+        if (n.patch_tok < 0 || n.start_tok < 0 || n.end_tok < 0) throw std::runtime_error("the vocabulary has no image tokens");
+        n.max_image_tokens = std::max(1, env_int("HOUSHO_IMAGE_MAX_TOKENS", 576));
+        n.image_budget = (size_t) std::max(32, env_int("HOUSHO_IMAGE_CACHE_MIB", 512)) << 20;
+    }
     n.kv_check = env_int("HOUSHO_KV_CHECK", 0) != 0;
     cfg_.n_batch = n.max_tokens;
     n_vocab_ = n.gpu->config().n_vocab;
@@ -72,7 +98,88 @@ Engine::Engine(const EngineConfig & cfg) : cfg_(cfg) {
     if (n.tok.eos() >= 0 && std::find(n.eog.begin(), n.eog.end(), n.tok.eos()) == n.eog.end()) n.eog.push_back(n.tok.eos());
 }
 
-Engine::~Engine() { delete native_; }
+Engine::~Engine() {
+    if (native_) for (auto & kv : native_->images) native::cuda::MuseVision::free_embeddings(kv.second.dev);
+    delete native_;
+}
+
+bool Engine::vision_enabled() const { return native_->vision != nullptr; }
+int Engine::image_tokens_max() const { return native_->max_image_tokens; }
+
+bool Engine::add_image(const uint8_t * bytes, size_t nbytes, int max_tokens, std::vector<Token> * tokens, std::string * err) {
+    Native & n = *native_;
+    if (!n.vision) {
+        if (err) *err = "image input is not available: the server was started without a vision projector (--mmproj)";
+        return false;
+    }
+    if (max_tokens <= 0) max_tokens = n.max_image_tokens;
+    native::VisionImage im;
+    if (!native::prepare_vision_image(bytes, nbytes, max_tokens, &im, err)) return false;
+    const uint64_t key = im.hash;
+    auto emit = [&](const Native::Image & e) {
+        tokens->clear();
+        tokens->push_back(n.start_tok);
+        for (int i = 0; i < e.n; ++i) tokens->push_back(kImageTokenBase + (Token) (e.first_row + i));
+        tokens->push_back(n.end_tok);
+    };
+    {
+        std::lock_guard<std::mutex> lk(n.img_mu);
+        auto it = n.images.find(key);
+        if (it != n.images.end()) {
+            it->second.refs++, it->second.last_use = ++n.use_clock;
+            emit(it->second);
+            return true;
+        }
+    }
+    std::lock_guard<std::mutex> enc(n.enc_mu);                     // one encoding at a time
+    {
+        std::lock_guard<std::mutex> lk(n.img_mu);                  // another thread may have finished the same image
+        auto it = n.images.find(key);
+        if (it != n.images.end()) {
+            it->second.refs++, it->second.last_use = ++n.use_clock;
+            emit(it->second);
+            return true;
+        }
+    }
+    void * dev = n.vision->encode(im, err);
+    if (!dev) return false;
+    std::lock_guard<std::mutex> lk(n.img_mu);
+    Native::Image e;
+    e.dev = dev, e.n = im.n_tokens(), e.refs = 1, e.key = key, e.last_use = ++n.use_clock;
+    e.first_row = n.next_row;
+    n.next_row += e.n;
+    n.images[key] = e;
+    n.by_row[e.first_row] = key;
+    // keep the cache within its budget: the least recently used pictures that no request holds go first
+    const size_t row_bytes = (size_t) n.vision->n_embd_out() * 2;
+    for (;;) {
+        size_t total = 0;
+        for (auto & kv : n.images) total += (size_t) kv.second.n * row_bytes;
+        if (total <= n.image_budget) break;
+        const Native::Image * victim = nullptr;
+        for (auto & kv : n.images)
+            if (kv.second.refs == 0 && (!victim || kv.second.last_use < victim->last_use)) victim = &kv.second;
+        if (!victim) break;
+        native::cuda::MuseVision::free_embeddings(victim->dev);
+        n.by_row.erase(victim->first_row);
+        n.images.erase(victim->key);
+    }
+    emit(e);
+    return true;
+}
+
+void Engine::release_image(const std::vector<Token> & tokens) {
+    Native & n = *native_;
+    std::lock_guard<std::mutex> lk(n.img_mu);
+    for (Token t : tokens) {
+        if (t < kImageTokenBase) continue;
+        const int64_t row = (int64_t) t - kImageTokenBase;
+        auto it = n.by_row.find(row);
+        if (it == n.by_row.end()) continue;                        // not the first row of an image
+        auto im = n.images.find(it->second);
+        if (im != n.images.end() && im->second.refs > 0) im->second.refs--;
+    }
+}
 
 int Engine::n_ctx_seq() const { return cfg_.kv_unified ? cfg_.n_ctx : cfg_.n_ctx / std::max(1, cfg_.n_seq_max); }
 
@@ -117,6 +224,8 @@ int Engine::decode(const std::vector<Item> & items) {
         groups[gi].push_back((int) i);
     }
     std::vector<int32_t> tokens(N);
+    std::vector<const void *> ext(N, nullptr);
+    bool any_ext = false;
     std::vector<int> slots(N);
     std::vector<char> want(N);
     n.out_row.assign(N, -1);
@@ -126,6 +235,24 @@ int Engine::decode(const std::vector<Item> & items) {
         for (int i : grp) {
             const Item & it = items[i];
             tokens[k] = it.token, slots[k] = it.seq, want[k] = it.want_logits;
+            if (it.token >= kImageTokenBase) {                                 // one row of an image
+                const int64_t row = (int64_t) it.token - kImageTokenBase;
+                std::lock_guard<std::mutex> lk(n.img_mu);
+                auto b = n.by_row.upper_bound(row);
+                const Native::Image * im = nullptr;
+                if (b != n.by_row.begin()) {
+                    --b;
+                    const auto f = n.images.find(b->second);
+                    if (f != n.images.end() && row < f->second.first_row + f->second.n) im = &f->second;
+                }
+                if (!im) {
+                    std::fprintf(stderr, "native decode: image row %lld is not in the cache\n", (long long) row);
+                    return -4;
+                }
+                ext[k] = (const char *) im->dev + (size_t) (row - im->first_row) * n.vision->n_embd_out() * 2;
+                tokens[k] = n.patch_tok;
+                any_ext = true;
+            }
             if (it.want_logits) n.out_row[i] = n_out++;
             ++k;
         }
@@ -139,6 +266,7 @@ int Engine::decode(const std::vector<Item> & items) {
     }
     n.logits.assign(n_out, {});
     try {
+        if (any_ext) gpu.set_external_rows(std::move(ext));
         gpu.decode(tokens, slots, want, &n.argmax, nullptr);
         if (n.kv_check) gpu.kv().check();
     } catch (const std::exception & e) {

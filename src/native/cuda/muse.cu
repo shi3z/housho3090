@@ -642,6 +642,14 @@ template <int FMT> void launch_qm(const uint8_t * W, size_t rb, const float * x,
 }
 
 // ---------------------------------------------------------------- small kernels
+// rows of the next step that are not tokens but image embeddings (float16 [n_embd] in device memory): they replace
+// the embedding of the token
+__global__ void k_ext_embd(const void * const * __restrict__ ext, int D, float * __restrict__ out) {
+    const __half * src = (const __half *) ext[blockIdx.x];
+    if (!src) return;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t) blockIdx.x * D + i] = __half2float(src[i]);
+}
+
 // token embedding row (IQ4_XS) decoded to float32
 __global__ void k_embed(const uint8_t * __restrict__ W, size_t row_bytes, const int * __restrict__ tok, int D, float * out) {
     const int t = blockIdx.x;
@@ -961,6 +969,7 @@ MuseGpu::MuseGpu(const Gguf & g, const MuseOptions & o) : c_(muse_config(g)), o_
     ck(cudaMemset(d_q8_, 0, qrows * c_.n_ff), "init"), ck(cudaMemset(d_q8ds_, 0, qrows * c_.n_ff / 32 * 8), "init");
     d_part_ = fa(std::max((size_t) T * c_.n_head, (size_t) 16 * 32 * 16) * (c_.head_dim + 2));
     d_out_rows_ = fa((size_t) o_.max_outputs * D), d_logits_ = fa((size_t) o_.max_outputs * V);
+    d_ext_ = (const void **) dev_alloc((size_t) T * sizeof(void *));
     d_tokens_ = (int *) dev_alloc((size_t) T * 4), d_slots_ = (int *) dev_alloc((size_t) T * 4), d_pos_ = (int *) dev_alloc((size_t) T * 4);
     d_want_ = (int *) dev_alloc((size_t) o_.max_outputs * 4), d_argmax_ = (int *) dev_alloc((size_t) o_.max_outputs * 4);
     // the positional pool takes what is left of the GPU memory, less a margin
@@ -1044,6 +1053,12 @@ void MuseGpu::decode(const std::vector<int32_t> & tokens, const std::vector<int>
     const int max_pos = *std::max_element(pos.begin(), pos.end());
     const int qw = c_.q_width(), kvw = c_.kv_width();
     k_embed<<<T, 256>>>((const uint8_t *) embd_.d, (size_t) (D / 256) * 136, d_tokens_, D, d_res_);
+    if (!ext_rows_.empty()) {
+        if ((int) ext_rows_.size() != T) throw std::runtime_error("decode: external rows do not match the tokens");
+        ck(cudaMemcpyAsync(d_ext_, ext_rows_.data(), (size_t) T * sizeof(void *), cudaMemcpyHostToDevice, 0), "upload ext");
+        k_ext_embd<<<T, 256>>>(d_ext_, D, d_res_);
+        ext_rows_.clear();
+    }
     k_rmsnorm<<<T, 256>>>(d_res_, nullptr, D, c_.eps, d_res_);   // the embedding is normalized without a weight
     for (int il = 0; il < c_.n_layer; ++il) {
         const Layer & L = layers_[il];

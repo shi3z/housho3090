@@ -15,6 +15,7 @@ find_package(OpenMP REQUIRED)
 # GGUF reader, tokenizer and chat template
 add_library(housho_native STATIC
   src/native/gguf.cpp
+  src/native/vision_image.cpp
   src/native/tokenizer.cpp
 )
 target_include_directories(housho_native PUBLIC include)
@@ -37,9 +38,11 @@ if(CMAKE_CUDA_COMPILER)
   find_package(CUDAToolkit REQUIRED)
 
   # Muse Glimmer 1.5 on the GPU (sm_80, sm_86)
-  add_library(housho_muse_cuda STATIC src/native/cuda/muse.cu src/native/cuda/kv.cu)
+  add_library(housho_muse_cuda STATIC src/native/cuda/muse.cu src/native/cuda/vision.cu src/native/cuda/kv.cu)
   set_target_properties(housho_muse_cuda PROPERTIES CUDA_ARCHITECTURES "80;86" CUDA_STANDARD 17)
   target_link_libraries(housho_muse_cuda PUBLIC housho_native CUDA::cudart)
+  add_executable(native_vision_check tests/native_vision_check.cpp)
+  target_link_libraries(native_vision_check housho_muse_cuda)
   add_executable(native_muse_check tests/native_muse_check.cpp)
   target_link_libraries(native_muse_check housho_muse_cuda)
   add_executable(native_muse_bench tests/native_muse_bench.cpp)
