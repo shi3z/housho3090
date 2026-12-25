@@ -589,7 +589,7 @@ std::string message_text(const json & m, std::vector<std::string> * images) {
 
 // OpenAI messages and tools -> the chat template of Muse Glimmer (src/native/tokenizer.cpp). `effort`: the model's
 // own scale (xhigh, high, medium, low); an OpenAI reasoning_effort is mapped onto it.
-std::string muse_prompt(const json & messages, const json & tools, const std::string & effort, std::vector<std::string> * images) {
+std::string muse_prompt(const json & messages, const json & tools, const std::string & effort, std::vector<std::string> * images, bool gen_prompt = true) {
     std::vector<native::ChatMessage> ms;
     std::map<std::string, std::string> call_name;                   // tool_call_id -> function name
     for (const auto & m : messages) {
@@ -619,6 +619,7 @@ std::string muse_prompt(const json & messages, const json & tools, const std::st
     }
     native::ChatOptions o;
     o.reasoning_effort = effort;
+    o.add_generation_prompt = gen_prompt;
     if (tools.is_array())
         for (const auto & t : tools) {
             const json & f = t.contains("function") ? t["function"] : t;
@@ -1296,6 +1297,114 @@ int main(int argc, char ** argv) {
                 return true;
             },
             [io](bool) { io->cancel = true; });
+    });
+
+    // Persistent contexts, for orchestrators that run many agents over one shared prefix (parallel research).
+    //   POST   /v1/ctx            {"messages": [...], "parent": id?, "delta": bool, "effort": "low"}
+    //       Creates a context, or forks `parent` (the history is shared, no KV is copied or evaluated again), and
+    //       evaluates the messages without a generation prompt. With a parent the messages are appended to the
+    //       parent's history ("delta": the template is applied to the new messages only). -> {"id", "length", "prefill"}
+    //   POST   /v1/ctx/<id>/gen   {"messages": [...] (delta), "max_tokens", "temperature", "top_p", "seed", "effort"}
+    //       Appends the messages and a generation prompt and generates. The context keeps its history (and KV) after
+    //       the answer, so a tool result can be appended later without evaluating anything again.
+    //   DELETE /v1/ctx/<id>
+    // Text of the messages is escaped by the template like in /v1/chat/completions: a document cannot write control tokens.
+    struct PCtx { std::mutex mu; CtxId id; std::string effort; };
+    auto pctx = std::make_shared<std::map<long, std::shared_ptr<PCtx>>>();
+    auto pctx_mu = std::make_shared<std::mutex>();
+    auto pctx_next = std::make_shared<std::atomic<long>>(1);
+    auto delta_text = [&](const json & msgs, const std::string & effort, bool gen) {
+        // the template applied to `msgs` alone: render a fixed leading message with and without them and subtract
+        json base = json::array({{{"role", "user"}, {"content", "x"}}});
+        const std::string pre = muse_prompt(base, json::array(), effort, nullptr, false);
+        json all = base;
+        for (const auto & m : msgs) all.push_back(m);
+        const std::string full = muse_prompt(all, json::array(), effort, nullptr, gen);
+        if (full.compare(0, pre.size(), pre) != 0) throw std::runtime_error("template is not prefix-stable");
+        return full.substr(pre.size());
+    };
+    http.Post("/v1/ctx", [&, pctx, pctx_mu, pctx_next, delta_text](const httplib::Request & req, httplib::Response & res) {
+        json o = json::parse(req.body, nullptr, false);
+        if (o.is_discarded() || !o.contains("messages")) return bad(res, 400, "body must be JSON with messages");
+        const std::string effort = o.value("effort", std::string("low"));
+        std::shared_ptr<PCtx> parent;
+        if (o.contains("parent")) {
+            std::lock_guard<std::mutex> lk(*pctx_mu);
+            auto it = pctx->find(o["parent"].get<long>());
+            if (it == pctx->end()) return bad(res, 404, "no such parent context");
+            parent = it->second;
+        }
+        if ((long) pctx->size() >= seqs - 1) return bad(res, 429, "no free sequence: delete finished contexts");
+        std::string text;
+        try {
+            text = parent || o.value("delta", false) ? delta_text(o["messages"], effort, false)
+                                                      : muse_prompt(o["messages"], json::array(), effort, nullptr, false);
+        } catch (const std::exception & e) { return bad(res, 400, std::string("chat template: ") + e.what()); }
+        auto pc = std::make_shared<PCtx>();
+        pc->effort = effort;
+        std::vector<Token> toks = eng.tokenize(text);
+        GenParams p;
+        p.max_tokens = 0;
+        if (o.value("snapshot", false) && toks.size() >= 64) p.cache_prefix = (int) toks.size();
+        if (o.contains("snapshot_messages")) {   // park the first K messages as the shared prefix of later, independent prompts
+            const int k = o["snapshot_messages"].get<int>();
+            json head = json::array();
+            for (int i = 0; i < k && i < (int) o["messages"].size(); i++) head.push_back(o["messages"][i]);
+            p.cache_prefix = (int) eng.tokenize(muse_prompt(head, json::array(), effort, nullptr, false)).size();
+        }
+        {
+            std::lock_guard<std::mutex> lk(parent ? parent->mu : pc->mu);
+            pc->id = sched.create(parent ? parent->id : -1);
+        }
+        const GenResult r = toks.empty() ? GenResult() : sched.generate(pc->id, toks, p).get();
+        if (r.reason == StopReason::Error) { sched.release(pc->id); return bad(res, 500, r.error); }
+        const long id = pctx_next->fetch_add(1);
+        { std::lock_guard<std::mutex> lk(*pctx_mu); (*pctx)[id] = pc; }
+        res.set_content(json({{"id", id}, {"length", sched.length(pc->id)}, {"prompt_tokens", (int) toks.size()},
+                              {"cached", r.n_prompt_cached}, {"forked", parent != nullptr}}).dump(), "application/json");
+    });
+    http.Post(R"(/v1/ctx/(\d+)/gen)", [&, pctx, pctx_mu, delta_text](const httplib::Request & req, httplib::Response & res) {
+        json o = json::parse(req.body, nullptr, false);
+        if (o.is_discarded()) return bad(res, 400, "body must be JSON");
+        std::shared_ptr<PCtx> pc;
+        {
+            std::lock_guard<std::mutex> lk(*pctx_mu);
+            auto it = pctx->find(std::stol(req.matches[1]));
+            if (it == pctx->end()) return bad(res, 404, "no such context");
+            pc = it->second;
+        }
+        std::lock_guard<std::mutex> one(pc->mu);                 // one generation per context at a time
+        std::string text;
+        try {
+            text = o.contains("messages") && !o["messages"].empty() ? delta_text(o["messages"], pc->effort, true) : "<|start|>assistant";
+        } catch (const std::exception & e) { return bad(res, 400, std::string("chat template: ") + e.what()); }
+        std::vector<Token> toks = eng.tokenize(text);
+        GenParams p;
+        p.max_tokens = std::max(1, std::min(o.value("max_tokens", 512), eng.n_ctx_seq() - sched.length(pc->id) - (int) toks.size() - 8));
+        p.temperature = o.value("temperature", 1.0f);
+        p.top_p = o.value("top_p", 0.95f);
+        p.top_k = o.value("top_k", 64);
+        p.seed = o.value("seed", (uint64_t) 0);
+        if (sched.length(pc->id) + (int) toks.size() + 16 > eng.n_ctx_seq()) return bad(res, 400, "context_length_exceeded");
+        const GenResult r = sched.generate(pc->id, toks, p).get();
+        if (r.reason == StopReason::Error) return bad(res, 500, r.error);
+        std::string out = eng.detokenize(r.tokens, true);
+        res.set_content(json({{"text", json::parse(json(out).dump(-1, ' ', false, json::error_handler_t::replace))}, {"n_gen", (int) r.tokens.size()},
+                              {"n_prompt", r.n_prompt}, {"cached", r.n_prompt_cached}, {"reason", to_string(r.reason)},
+                              {"length", sched.length(pc->id)}, {"ttft", r.ttft}, {"t_total", r.t_total}}).dump(), "application/json");
+    });
+    http.Delete(R"(/v1/ctx/(\d+))", [&, pctx, pctx_mu](const httplib::Request & req, httplib::Response & res) {
+        std::shared_ptr<PCtx> pc;
+        {
+            std::lock_guard<std::mutex> lk(*pctx_mu);
+            auto it = pctx->find(std::stol(req.matches[1]));
+            if (it == pctx->end()) return bad(res, 404, "no such context");
+            pc = it->second;
+            pctx->erase(it);
+        }
+        std::lock_guard<std::mutex> one(pc->mu);
+        sched.release(pc->id);
+        res.set_content("{\"ok\":true}", "application/json");
     });
     http.Get("/health", [&](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
 

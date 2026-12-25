@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parallel Research</title>
+<link rel="stylesheet" href="/research.css">
+</head>
+<body>
+<header>
+  <a href="/">← museagent</a>
+  <h1>Parallel Research</h1>
+  <span id="state"></span>
+</header>
+<form id="form">
+  <textarea id="goal" rows="2" placeholder="調査目的 (例: 2025年以降の小型原子炉の主要プロジェクトを比較して出典付きでまとめる)"></textarea>
+  <label>エージェント数 <input id="n" type="number" min="1" max="24" value="8"></label>
+  <label>構成
+    <select id="mode">
+      <option value="kv+dedupe">KV共有 + Web重複排除</option>
+      <option value="kv">KV共有</option>
+      <option value="independent">独立 (共有なし)</option>
+    </select>
+  </label>
+  <label title="固定の架空文書群。外部アクセスなしで試せる"><input id="corpus" type="checkbox"> デモ文書群 (オフライン)</label>
+  <button id="start" class="primary">調査開始</button>
+  <button id="stop" type="button" hidden>停止</button>
+</form>
+<div id="error"></div>
+<section id="gauges"></section>
+<div class="cols">
+  <section>
+    <h2>調査エージェント</h2>
+    <table id="agents"><thead><tr><th>#</th><th>担当</th><th>状況</th><th>取得中のURL</th><th>発見</th></tr></thead><tbody></tbody></table>
+  </section>
+  <section>
+    <h2>発見事項 <small id="evsum"></small></h2>
+    <ul id="facts"></ul>
+    <h2>進行</h2>
+    <ul id="log"></ul>
+  </section>
+</div>
+<section>
+  <h2>レポート</h2>
+  <pre id="report">(調査が終わると出典付きの Markdown が出ます)</pre>
+</section>
+<script src="/research.js"></script>
+</body>
+</html>

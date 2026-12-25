@@ -70,7 +70,7 @@ def check(build=False):
         ok &= not r.returncode
     if ok:
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "tests/test_toolkit.py",
-                            "tests/test_extras.py"], cwd=HERE, capture_output=True, text=True, timeout=240)
+                            "tests/test_extras.py", "tests/test_research.py"], cwd=HERE, capture_output=True, text=True, timeout=240)
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "出力なし"
         out.append("テスト: " + ("OK " if not r.returncode else "失敗 ") + last)
         if r.returncode:

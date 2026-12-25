@@ -114,3 +114,5 @@ a { color:var(--accent); overflow-wrap:anywhere; }
   .activity-open #activity { transform:none; }
   #toggle-activity { display:block; position:relative; z-index:2; }
 }
+
+.navlink { display: block; margin: 6px 12px; font-size: 13px; color: inherit; opacity: .8; }
