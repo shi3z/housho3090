@@ -26,3 +26,15 @@ repository's `housho-serve` instead of muse-inference. Python standard library o
 Differences from the Mac version: the server holds 3 conversations at a time (`agent.SEQS`) and all of them share one KV
 pool; the notification tool uses `notify-send`; the `serve` tool (apps behind `tailscale serve`) needs
 `sudo tailscale set --operator=$USER` once; no UCE/search experiments.
+
+## Self-update
+
+The agent can change its own source (`webui/`) and swap in the new version: it edits the files, runs
+`self_update check` (syntax, import, tests, `node --check`), then `self_update apply "<what changed>"` after you approve.
+That commits (as `museagent`, to the local repository only), restarts `housho-webui` through a separate transient systemd
+unit, and waits for the new version to report that it is up. If it does not within 4 minutes, the previous known-good
+commit (git tag `webui-good`) is restored and started again. The result is posted into the conversation that asked, and the
+agent continues. `apply` also takes `build: true` to rebuild `housho-serve` first. `self_update rollback` goes back to the
+known-good version by hand.
+
+Restarting stops the other running conversations (they are marked interrupted), which is why apply always asks.
