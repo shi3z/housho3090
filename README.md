@@ -237,3 +237,7 @@ python3 scripts/summarize_harbor_job.py results/official_benchmarks/terminal_ben
 - One GPU: the three Terminal-Bench tasks that need a GPU of their own are not run and are counted as unsolved in
   the 66-task figure.
 - Only Qwen3.8 Flash Next UD-IQ4_XS has been tested.
+
+## Parallel Web Research
+Many research agents on one GPU with shared KV and deduplicated web access: see [docs/RESEARCH.md](docs/RESEARCH.md)
+(Web UI page `/research`, benchmark on the RTX 3090).
