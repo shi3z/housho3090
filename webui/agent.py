@@ -598,6 +598,7 @@ SYSTEM_PROMPT = """あなたは有能なコーディングエージェントで�
 - 上に無いツール (Web検索、Webアプリの起動、常駐プロセス) は tool_search で読み込み、use_tool で呼ぶ
 - Webアプリを見せるときは serve を使う。常駐プロセスを bash で起動しない
 - 画像・動画・画面の見た目の確認は view_media で直接見る。画素をコードで解析して代用しない
+- 自分自身 (この Web UI / エージェント) の改造は、ソース ({src}) を edit_file で直し、self_update check で検査し、self_update apply で再起動して入れ替える。systemctl や kill で自分を止めない。再起動後は会話に結果が届くので続きをする。起動に失敗すれば自動で元の版に戻る
 - GPU の利用率は `nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv` で分かる
 - 終了は必ず finish ツールで宣言する。途中経過の説明だけで手を止めない"""
 
@@ -633,7 +634,7 @@ class Agent:
         self.tools = Tools(perms, 12000 if self.context >= 65536 else 6000, cwd)
         self.tools.agent = self
         self.system = {"role": "system", "content": SYSTEM_PROMPT.format(
-            cwd=cwd or os.getcwd(), today=datetime.now().strftime("%Y-%m-%d"))}
+            cwd=cwd or os.getcwd(), today=datetime.now().strftime("%Y-%m-%d"), src=HERE)}
         os.makedirs(STATE_DIR, exist_ok=True)
         self.log_path = os.path.join(STATE_DIR, "session.jsonl")
         self.session_id = None

@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import agent
 import schedule
+import selfmod
 import browser
 import toolkit
 import claude_tasks
@@ -790,6 +791,7 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         print(f"http://{server.server_address[0]}:{args.port}" + (f"/?token={args.token}" if args.token else ""))
     sys.stdout.flush()
+    selfmod.on_start(Handler.app, args.port)
 
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

@@ -19,6 +19,7 @@ import browser
 import extras
 import memory_tools
 import schedule
+import selfmod
 import subagent
 import web_tools
 
@@ -332,7 +333,7 @@ HINTS = {"list_dir": "ディレクトリ一覧", "web_search": "Web検索", "web
          "notify": "通知を出す", "agent": "サブエージェントを並列実行", "mcp": "外部の MCP ツール",
          "skill": "手順書を読む", "task": "作業一覧",
          "view_media": "画像・動画を直接見る", "process": "常駐コマンドの起動・停止・ログ",
-         "serve": "Webアプリの作成・起動・一覧・停止"}
+         "serve": "Webアプリの作成・起動・一覧・停止", "self_update": "自分のソースの検査・更新・再起動・巻き戻し"}
 _add("memory_search", "過去の会話、作業履歴 (Claude Code を含む)、保存した記憶を検索する。", ["query"],
      {"query": S, "limit": I}, handler=memory_tools.memory_search, timeout=180, category="memory")
 _add("memory_write", "後の会話でも使う知識を保存する。", ["text"],
@@ -357,6 +358,13 @@ _add("skill", "手順書 (スキル) の一覧と読み込み。", ["action"], {
 _add("task", "この会話の作業一覧を管理する。", ["action"],
      {"action": {**S, "description": "add/update/list"}, "title": S, "id": I,
       "status": {**S, "description": "pending/in_progress/done"}}, handler=extras.task, category="extension")
+_add("self_update", "自分自身 (この Web UI とエージェントのソース) を改造して再起動し、新しい版に入れ替える。"
+     "編集 → check → apply の順。起動に失敗したら自動で元の版に戻る。", ["action"],
+     {"action": {**S, "description": "status/check/apply/rollback/history"},
+      "message": {**S, "description": "apply の変更内容 (コミットメッセージ)"},
+      "build": {**B, "description": "推論サーバー (C++) も作り直してから再起動する"},
+      "note": {**S, "description": "再起動後の自分への引き継ぎメモ"}},
+     handler=selfmod.tool, permission="exec", timeout=1800, side_effects=True, category="system")
 _add("tool_search", "追加のツールを読み込む (スキーマが返る)。該当する用途ならまずこれを呼ぶ: "
      + "、".join(f"{t.name}={HINTS[t.name]}" for t in REGISTRY.deferred()), ["query"],
      {"query": {**S, "description": "ツール名、select:a,b、カテゴリ (files/web/media)、キーワード"}},
