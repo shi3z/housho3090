@@ -37,6 +37,8 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <cmath>
 #include <csignal>
 #include <fcntl.h>
@@ -1006,14 +1008,39 @@ int main(int argc, char ** argv) {
                         "application/json");
     });
     http.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
-        res.set_content(json({{"object", "list"}, {"data", json::array({{{"id", "housho"}, {"object", "model"}}})}}).dump(), "application/json");
+        res.set_content(json({{"object", "list"}, {"data", json::array({{{"id", "housho"}, {"object", "model"}, {"context_length", eng.n_ctx_seq()}}})}}).dump(), "application/json");
     });
-    // Chat completion with tool calls: the chat template of the model renders the messages; one context per segment of the
-    // answer. No streaming.
-    http.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
-        json o = json::parse(req.body, nullptr, false);
-        if (o.is_discarded() || !o.contains("messages")) return bad(res, 400, "body must be JSON with messages");
-        if (o.value("stream", false)) return bad(res, 400, "streaming is not supported");
+    // Chat completion with tool calls: the chat template of the model renders the messages and the model answers in one
+    // stream of segments. With "stream": true the reply is server-sent events: every generated token as {"choices": [],
+    // "raw": "..."} (what the model writes, markers included), deltas of reasoning_content and content as they come, the
+    // tool calls and the usage at the end.
+    struct ChatIO {
+        bool stream = false;
+        int status = 200;
+        std::string body;                       // the reply of a call without streaming
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> q;              // chunks of a stream
+        bool done = false;
+        std::atomic<bool> cancel{false};        // the client went away
+        void push(std::string chunk) {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(std::move(chunk));
+            cv.notify_all();
+        }
+        void finish() {
+            std::lock_guard<std::mutex> lk(mu);
+            done = true;
+            cv.notify_all();
+        }
+    };
+    auto sse = [](const json & j) { return "data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"; };
+    auto chat_run = [&, sse](const json & o, const std::shared_ptr<ChatIO> & io) {
+        auto fail = [&](int code, const std::string & msg) {
+            io->status = code;
+            io->body = json({{"error", msg}}).dump();
+            if (io->stream) io->push(sse({{"error", {{"message", msg}, {"code", code}}}}) + "data: [DONE]\n\n");
+        };
         {
             std::unique_lock<std::mutex> lk(S.mu);
             S.cv.wait(lk, [&] { return S.used + 1 <= S.capacity; });
@@ -1030,7 +1057,9 @@ int main(int argc, char ** argv) {
             std::lock_guard<std::mutex> lk(S.mu);
             S.used--;
             S.cv.notify_all();
-            return bad(res, 400, std::string("chat template: ") + e.what());
+            fail(400, std::string("chat template: ") + e.what());
+            io->finish();
+            return;
         }
         GenParams p;
         const int max_total = o.contains("max_completion_tokens") ? o["max_completion_tokens"].get<int>() : o.value("max_tokens", 4096);
@@ -1038,13 +1067,15 @@ int main(int argc, char ** argv) {
         p.top_p = o.value("top_p", 1.0f);
         p.seed = o.value("seed", (uint64_t) 0);
         const bool debug = getenv("HOUSHO_DEBUG") != nullptr;
+        const std::string cid = "chatcmpl-" + std::to_string(S.seq.fetch_add(1));
+        const std::string model_name = o.value("model", std::string("housho"));
         // The model answers in segments " to=<recipient><|message|>text", joined by <|eom|><|start|>assistant (thoughts to
         // "self", a note before a call, one call of several) and the last one ended by <|eot|>.
         std::string reasoning, content, error;
         std::vector<std::string> call_texts;
         int n_prompt = 0, n_cached = 0, n_gen = 0;
         StopReason reason = StopReason::Eog;
-        bool too_long = false;
+        bool failed = false;
         {
             std::vector<Token> toks = eng.tokenize(prompt);
             // pictures: each <|patch|> of the prompt becomes <|image_start|>, one placeholder per embedding, <|image_end|>
@@ -1079,13 +1110,79 @@ int main(int argc, char ** argv) {
             }
             n_prompt = (int) toks.size();
             if (!image_error.empty()) {
-                too_long = true;      // no generation: the answer is the error
-                bad(res, 400, "image input: " + image_error);
+                failed = true;
+                fail(400, "image input: " + image_error);
             } else if ((int) toks.size() + 16 > eng.n_ctx_seq()) {
-                too_long = true;
-                bad(res, 400, "context_length_exceeded: the prompt has " + std::to_string(toks.size()) + " tokens, the limit is " + std::to_string(eng.n_ctx_seq()));
+                failed = true;
+                fail(400, "context_length_exceeded: the prompt has " + std::to_string(toks.size()) + " tokens, the limit is " + std::to_string(eng.n_ctx_seq()));
             } else {
                 p.max_tokens = std::max(1, std::min(max_total, eng.n_ctx_seq() - (int) toks.size() - 8));
+                // a conversation grows by appending: park the prompt, so that the next round only evaluates what is new
+                if (toks.size() >= 128) p.cache_prefix = (int) toks.size();
+                if (io->stream) {
+                    // the live view: raw tokens, and the text of the segments for the user and of the thoughts as they come
+                    struct Live {
+                        enum { HEAD, SELF, USER, CALL } st = HEAD;
+                        std::string head, hold;     // header text of a segment; bytes of a cut UTF-8 character
+                        bool first = true;
+                    };
+                    auto live = std::make_shared<Live>();
+                    p.on_token = [&, live, io, sse, cid, model_name](Token t) {
+                        if (io->cancel.load()) return false;
+                        if (eng.is_eog(t)) return true;
+                        const std::string piece = eng.piece(t, true);
+                        io->push(sse({{"choices", json::array()}, {"raw", piece}}));
+                        auto emit = [&](const char * key, std::string text) {
+                            if (text.empty()) return;
+                            json d = {{key, text}};
+                            if (live->first) d["role"] = "assistant", live->first = false;
+                            io->push(sse({{"id", cid}, {"object", "chat.completion.chunk"}, {"model", model_name}, {"choices", json::array({{{"index", 0}, {"delta", d}, {"finish_reason", nullptr}}})}}));
+                        };
+                        auto text_out = [&](const std::string & s) {          // whole UTF-8 characters only
+                            std::string all = live->hold + s;
+                            size_t cut = all.size(), back = 0;
+                            while (cut > 0 && back < 4 && ((unsigned char) all[cut - 1] & 0xC0) == 0x80) --cut, ++back;
+                            if (cut > 0 && ((unsigned char) all[cut - 1] & 0x80)) {
+                                const unsigned char lead = (unsigned char) all[cut - 1];
+                                const size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+                                if (back + 1 < need) --cut;                    // the character is not complete yet
+                                else cut = all.size();
+                            } else cut = all.size();
+                            live->hold = all.substr(cut);
+                            const std::string out = all.substr(0, cut);
+                            if (live->st == Live::SELF) emit("reasoning_content", out);
+                            else if (live->st == Live::USER) emit("content", out);
+                        };
+                        if (piece == "<|start|>") { return true; }
+                        if (piece == "assistant" && live->st == Live::HEAD && live->head.empty()) return true;
+                        if (piece == "<|eom|>" || piece == "<|eot|>") { live->st = Live::HEAD; live->head.clear(); live->hold.clear(); return true; }
+                        if (piece == "<|message|>") {
+                            const size_t at = live->head.find("to=");
+                            std::string to = "user";
+                            if (at != std::string::npos) {
+                                to = live->head.substr(at + 3);
+                                while (!to.empty() && (to.back() == ' ' || to.back() == '\n')) to.pop_back();
+                            }
+                            live->st = to == "self" ? Live::SELF : (to == "user" || to == "commentary") ? Live::USER : Live::CALL;
+                            return true;
+                        }
+                        if (live->st == Live::HEAD) {
+                            live->head += piece;
+                            // a segment without header starts directly with its text
+                            const size_t lead = live->head.find_first_not_of(" \n");
+                            const std::string tr = lead == std::string::npos ? std::string() : live->head.substr(lead);
+                            const bool header_like = tr.compare(0, 3, "to=") == 0 || std::string("to=").compare(0, tr.size(), tr) == 0;
+                            if (!tr.empty() && !header_like) {
+                                live->st = Live::USER;
+                                text_out(live->head);
+                                live->head.clear();
+                            }
+                            return true;
+                        }
+                        if (live->st != Live::CALL) text_out(piece);
+                        return true;
+                    };
+                }
                 const CtxId c = sched.create();
                 const GenResult r = sched.generate(c, toks, p).get();
                 sched.release(c);
@@ -1117,27 +1214,90 @@ int main(int argc, char ** argv) {
                 }
             }
         }
-        if (!too_long) {
+        if (!failed) {
             if (!error.empty() || reason == StopReason::Error) {
-                bad(res, 500, error);
+                fail(500, error);
             } else {
                 long call_seq = S.seq.fetch_add(16);
                 json calls = json::array();
                 for (const auto & t : call_texts) for (auto & c : parse_tool_calls(t, tools, &call_seq)) calls.push_back(c);
-                json msg = {{"role", "assistant"}, {"content", json::parse(clean(content))}};
-                if (!calls.empty()) msg["tool_calls"] = calls;
-                if (!reasoning.empty()) msg["reasoning_content"] = json::parse(clean(reasoning));
-                json out = {{"id", "chatcmpl-" + std::to_string(S.seq.fetch_add(1))}, {"object", "chat.completion"}, {"model", o.value("model", std::string("housho"))},
-                       {"choices", json::array({{{"index", 0}, {"message", msg}, {"finish_reason", !calls.empty() ? "tool_calls" : reason == StopReason::MaxTokens ? "length" : "stop"}}})},
-                       {"usage", {{"prompt_tokens", n_prompt}, {"completion_tokens", n_gen}, {"total_tokens", n_prompt + n_gen},
-                                  {"prompt_tokens_details", {{"cached_tokens", n_cached}}}}}};
-                res.set_content(out.dump(), "application/json");
+                const char * finish = !calls.empty() ? "tool_calls" : reason == StopReason::MaxTokens ? "length" : "stop";
+                const json usage = {{"prompt_tokens", n_prompt}, {"completion_tokens", n_gen}, {"total_tokens", n_prompt + n_gen},
+                                    {"prompt_tokens_details", {{"cached_tokens", n_cached}}}};
+                if (io->stream) {
+                    auto chunk = [&](json delta, json fin) {
+                        io->push(sse({{"id", cid}, {"object", "chat.completion.chunk"}, {"model", model_name}, {"choices", json::array({{{"index", 0}, {"delta", delta}, {"finish_reason", fin}}})}}));
+                    };
+                    if (!calls.empty()) {
+                        json tc = json::array();
+                        for (size_t i = 0; i < calls.size(); ++i) {
+                            json c = calls[i];
+                            c["index"] = (int) i;
+                            tc.push_back(c);
+                        }
+                        chunk({{"tool_calls", tc}}, nullptr);
+                    }
+                    chunk(json::object(), finish);
+                    io->push(sse({{"id", cid}, {"object", "chat.completion.chunk"}, {"model", model_name}, {"choices", json::array()}, {"usage", usage}}) + "data: [DONE]\n\n");
+                } else {
+                    json msg = {{"role", "assistant"}, {"content", json::parse(clean(content))}};
+                    if (!calls.empty()) msg["tool_calls"] = calls;
+                    if (!reasoning.empty()) msg["reasoning_content"] = json::parse(clean(reasoning));
+                    json out = {{"id", cid}, {"object", "chat.completion"}, {"model", model_name},
+                                {"choices", json::array({{{"index", 0}, {"message", msg}, {"finish_reason", finish}}})}, {"usage", usage}};
+                    io->body = out.dump();
+                }
             }
         }
-        std::lock_guard<std::mutex> lk(S.mu);
-        S.used--;
-        S.cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(S.mu);
+            S.used--;
+            S.cv.notify_all();
+        }
+        io->finish();
+    };
+    http.Post("/v1/chat/completions", [&, chat_run](const httplib::Request & req, httplib::Response & res) {
+        json o = json::parse(req.body, nullptr, false);
+        if (o.is_discarded() || !o.contains("messages")) return bad(res, 400, "body must be JSON with messages");
+        auto io = std::make_shared<ChatIO>();
+        io->stream = o.value("stream", false);
+        if (!io->stream) {
+            chat_run(o, io);
+            res.status = io->status;
+            res.set_content(io->body, "application/json");
+            return;
+        }
+        std::thread([chat_run, o, io] { chat_run(o, io); }).detach();
+        res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [io](size_t, httplib::DataSink & sink) {
+                std::unique_lock<std::mutex> lk(io->mu);
+                if (!io->cv.wait_for(lk, std::chrono::seconds(15), [&] { return !io->q.empty() || io->done; })) {
+                    lk.unlock();
+                    const std::string ka = ": keepalive\n\n";
+                    if (!sink.write(ka.data(), ka.size())) io->cancel = true;
+                    return !io->cancel.load();
+                }
+                while (!io->q.empty()) {
+                    const std::string c = std::move(io->q.front());
+                    io->q.pop_front();
+                    lk.unlock();
+                    if (!sink.write(c.data(), c.size())) {
+                        io->cancel = true;
+                        return false;
+                    }
+                    lk.lock();
+                }
+                if (io->done) {
+                    lk.unlock();
+                    sink.done();
+                }
+                return true;
+            },
+            [io](bool) { io->cancel = true; });
     });
+    http.Get("/health", [&](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
 
     std::fprintf(stderr, "housho-serve: %d sequences x %d tokens, %d places for sessions, listening on %s:%d\n", seqs, ctx_per_seq, S.capacity, host.c_str(), port);
     http.listen(host, port);
