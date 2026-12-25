@@ -25,7 +25,8 @@ Greedy output is identical to llama.cpp on a 14-token and a 2939-token prompt. D
 ## Benchmark: RTX PRO 6000 Blackwell Max-Q (96 GB, sm_120) with the same model
 
 Same `native_muse_bench`, built with `CUDA_ARCHITECTURES 80;86;120`, CUDA 13.0; two runs agree within 2 %. Raw output
-and the llama.cpp comparison in [docs/muse-bench-rtxpro6000.txt](docs/muse-bench-rtxpro6000.txt).
+and the llama.cpp comparison in [docs/muse-bench-rtxpro6000.txt](docs/muse-bench-rtxpro6000.txt). Run with the cooperation
+of ZETA Inc. (see [Acknowledgements](#acknowledgements)).
 
 | prompt tokens | 128 | 512 | 2048 | 3000 |
 |---|---|---|---|---|
@@ -257,3 +258,8 @@ python3 scripts/summarize_harbor_job.py results/official_benchmarks/terminal_ben
 - One GPU: the three Terminal-Bench tasks that need a GPU of their own are not run and are counted as unsolved in
   the 66-task figure.
 - Only Qwen3.8 Flash Next UD-IQ4_XS has been tested.
+
+## Acknowledgements
+
+The RTX PRO 6000 Blackwell benchmark above was made possible with the cooperation of ZETA Inc. (ZETA株式会社).
+We thank them for their support.
