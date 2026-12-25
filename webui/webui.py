@@ -551,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
         if any(hmac.compare_digest(t, self.token) for t in have + given):
             if given and not have:   # 初回: Cookie に覚えさせ、アドレスから合言葉を外す
                 self.send_response(302)
-                self.send_header("Set-Cookie", f"hw={self.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
+                self.send_header("Set-Cookie", f"hw={self.token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
                 self.send_header("Location", "/")
                 self.end_headers()
                 return False

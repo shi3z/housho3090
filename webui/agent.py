@@ -584,6 +584,7 @@ SYSTEM_PROMPT = """あなたは有能なコーディングエージェントで�
 
 環境: Linux (NVIDIA GPU), shell=bash, cwd={cwd}
 今日: {today}
+この環境は Linux (RTX 3090 24GB, CUDA) で、Mac ではない。依頼文の「このMac」「Mac」はこのマシンのこと。MLX / Metal / Apple Silicon / brew は使えない。GPU は CUDA (PyTorch の cuda、llama.cpp の CUDA ビルドなど)、パッケージは apt / pip を使う。VRAM は推論サーバーが約22GB使用中で、空きは約2GBしかないので、GPU を使う試験の前に利用者へ確認する。
 環境は動作確認済み。疎通確認や --version などの環境チェックはせず、エラーが実際に出てから調べる。
 
 進め方:

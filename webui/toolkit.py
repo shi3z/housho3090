@@ -345,7 +345,7 @@ _add("schedule", "指定日時や定期の実行を登録する。結果は通�
       "prompt": {**S, "description": "新しい会話で単独で実行できる依頼文"}, "cron": {**S, "description": "例: 0 9 * * * は毎朝9時"},
       "at": {**S, "description": "例: 2027-01-05T09:00"}, "every": {**I, "description": "何分ごと"}},
      handler=schedule.schedule_tool, permission="exec", side_effects=True, category="automation")
-_add("notify", "このMacに通知を出す。", ["message"], {"message": S, "title": S},
+_add("notify", "このマシンのデスクトップに通知を出す。", ["message"], {"message": S, "title": S},
      handler=schedule.notify, side_effects=True, category="automation")
 _add("agent", "独立した作業をサブエージェントに並列でやらせ、報告をまとめて受け取る。各依頼文は単独で分かるように書く。",
      ["tasks"], {"tasks": {"type": "array", "items": S, "description": "依頼文の配列 (最大6)"}},
