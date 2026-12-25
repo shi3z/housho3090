@@ -6,6 +6,7 @@
 再起動後は、更新を頼んだ会話に結果が届いて作業が続く。
 
 git の操作は専用の名義で行う (利用者の個人情報は使わない)。
+self-update test OK
 """
 import json
 import os
