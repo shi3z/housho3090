@@ -68,6 +68,37 @@ def ui_version():
     return max(os.path.getmtime(os.path.join(STATIC_DIR, name)) for name, _ in STATIC.values())
 
 
+UPLOAD_DIR = os.path.join(agent.STATE_DIR, "uploads")
+UPLOAD_MAX = 40 * 1024 * 1024
+UPLOAD_EXT = {*toolkit.IMAGE_EXT, ".pdf", ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".py", ".js", ".html", ".yaml", ".yml"}
+
+
+def save_upload(body):
+    """添付ファイルを保存して、エージェントが読めるパスを返す。名前は安全な文字だけにする"""
+    import base64
+    import binascii
+    name = os.path.basename(str(body.get("name", ""))).strip()
+    name = re.sub(r"[^\w.\-() ]", "_", name)[:120].lstrip(".") or "file"
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in UPLOAD_EXT:
+        raise ValueError(f"対応していない形式です ({ext or '拡張子なし'})。画像、PDF、テキスト系を添付できます")
+    try:
+        data = base64.b64decode(body.get("data", ""), validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("ファイルの内容が不正です")
+    if not data or len(data) > UPLOAD_MAX:
+        raise ValueError(f"ファイルは 1 バイト以上 {UPLOAD_MAX // 2**20} MB 以下にしてください")
+    if ext == ".pdf" and not data.startswith(b"%PDF"):
+        raise ValueError("PDF ではありません")
+    folder = os.path.join(UPLOAD_DIR, uuid.uuid4().hex[:12])
+    os.makedirs(folder, mode=0o700)
+    path = os.path.join(folder, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    kind = "image" if ext in toolkit.IMAGE_EXT else "pdf" if ext == ".pdf" else "text"
+    return {"path": path, "name": name, "kind": kind, "size": len(data)}
+
+
 class ResearchRun:
     """One Parallel Research run: the orchestrator on a thread and what the page shows about it."""
 
@@ -760,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "forbidden"})
         try:
             length = int(self.headers.get("Content-Length", 0))
-            if not 0 <= length <= 1_000_000:
+            if not 0 <= length <= (UPLOAD_MAX * 4 // 3 + 4096 if self.path == "/api/upload" else 1_000_000):
                 raise ValueError("リクエストが大きすぎます")
             raw = self.rfile.read(length) or b"{}"
             if self.path.startswith("/api/uce/") and self.app.uce:
@@ -772,6 +803,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("システムプロンプトは50万文字以内の文字列にしてください")
                 save_system_prompt(text)
                 return self._send(200, {"ok": True})
+            if self.path == "/api/upload":
+                return self._send(200, save_upload(body))
             if self.path == "/api/research":
                 n, mode = int(body.get("n", 8)), body.get("mode", "kv+dedupe")
                 goal = str(body.get("goal", "")).strip()

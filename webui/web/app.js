@@ -428,11 +428,56 @@ async function pollActivity() {
 
 // ---- 操作
 
+// 添付: ファイルを送って保存先のパスをもらい、送信する指示にパスを添える (モデルは view_media / read_pdf / read_file で読む)
+const attached = [];
+const READ = { image: "view_media", pdf: "read_pdf", text: "read_file" };
+function drawAttachments() {
+  $("attachments").replaceChildren(...attached.map((a, i) => {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.textContent = `${a.kind === "image" ? "🖼" : a.kind === "pdf" ? "📄" : "📝"} ${a.name} `;
+    const x = document.createElement("button");
+    x.type = "button"; x.textContent = "×"; x.title = "外す";
+    x.onclick = () => { attached.splice(i, 1); drawAttachments(); };
+    chip.append(x);
+    return chip;
+  }));
+}
+async function addFiles(files) {
+  for (const file of files) {
+    if (file.size > 40 * 1024 * 1024) { fail(new Error(`${file.name}: 40 MB を超えています`)); continue; }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      attached.push(await api("/api/upload", { name: file.name, data: btoa(bin) }));
+      drawAttachments(); fail(null);
+    } catch (err) { fail(err); }
+  }
+}
+$("attach").onclick = () => $("file").click();
+$("file").onchange = async (e) => { await addFiles([...e.target.files]); e.target.value = ""; };
+$("composer").addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+for (const type of ["dragover", "drop"]) {
+  document.addEventListener(type, (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    if (type === "drop") addFiles([...e.dataTransfer.files]);
+  });
+}
+
 $("composer").onsubmit = async (e) => {
   e.preventDefault();
-  const prompt = $("prompt").value.trim();
-  if (!prompt) return;
-  const button = e.target.querySelector("button");
+  let prompt = $("prompt").value.trim();
+  if (!prompt && !attached.length) return;
+  if (attached.length) {
+    prompt = (prompt || "添付ファイルを確認してください。") + "\n\n添付ファイル:\n" +
+      attached.map((a) => `- ${a.path} (${READ[a.kind]} で読む)`).join("\n");
+  }
+  const button = $("send");
   button.disabled = true;
   try {
     if (current) {
@@ -443,6 +488,7 @@ $("composer").onsubmit = async (e) => {
       select(id);
     }
     $("prompt").value = "";
+    attached.length = 0; drawAttachments();
     fail(null);
   } catch (err) { fail(err); }
   button.disabled = false;

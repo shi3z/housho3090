@@ -209,6 +209,48 @@ def view_media(tools, path, start=0, end=None, frames=8):
                  [f"{path} {t:.2f}s" for t in times])
 
 
+def read_pdf(tools, path, pages="1-10", as_image=False):
+    """PDF の文字を取り出す。文字が無い (スキャン) か as_image なら、ページを画像にして見せる"""
+    real = tools._local(os.path.expanduser(path))
+    if not os.path.isfile(real):
+        return f"エラー: ファイルがありません: {path}"
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return "エラー: pypdfium2 がありません (pip install pypdfium2)"
+    doc = pdfium.PdfDocument(real)
+    total = len(doc)
+    try:
+        lo, _, hi = str(pages).partition("-")
+        first, last = max(1, int(lo)), min(total, int(hi or lo))
+    except ValueError:
+        return "エラー: pages は 3 か 2-5 の形で指定する"
+    if first > last:
+        return f"エラー: ページ範囲が不正 (全 {total} ページ)"
+    texts = []
+    for i in range(first - 1, last):
+        texts.append(doc[i].get_textpage().get_text_range().strip())
+    body = "\n\n".join(f"--- ページ {first + k} ---\n{x}" for k, x in enumerate(texts))
+    scanned = sum(len(x) for x in texts) < 40 * len(texts)
+    if not (as_image or scanned):
+        more = f"\n(全 {total} ページ。続きは pages=\"{last + 1}-{min(total, last + 9)}\")" if last < total else ""
+        return f"{path} (全 {total} ページ、{first}-{last})\n{body[:30000]}{more}"
+    if tools.vision is False:
+        return "エラー: 文字が取れないスキャン PDF で、いまのモデルは画像を入力できない"
+    shots = min(last, first + MAX_IMAGES - 1)
+    os.makedirs(MEDIA_DIR, mode=0o700, exist_ok=True)
+    paths, labels = [], []
+    for i in range(first - 1, shots):
+        tmp = os.path.join(MEDIA_DIR, f".pdf-{os.getpid()}-{threading.get_ident()}.png")
+        doc[i].render(scale=1.6).to_pil().save(tmp)
+        paths.append(_store(["-i", tmp], 1568))
+        labels.append(f"{path} p.{i + 1}")
+        os.remove(tmp)
+    note = f"{path}: ページ {first}-{shots} を画像で表示 (全 {total} ページ)" + (
+        "。文字が取れないスキャン PDF" if scanned else "")
+    return Media(note, paths, labels)
+
+
 def data_url(path):
     with open(path, "rb") as f:
         return "data:image/jpeg;base64," + base64.b64encode(f.read()).decode()
@@ -316,6 +358,9 @@ _add("view_media", "画像か動画を直接見る (スクリーンショット�
      ["path"], {"path": S, "start": {**N, "description": "動画の開始秒"}, "end": {**N, "description": "動画の終了秒"},
                 "frames": {**I, "description": f"動画のフレーム数 (既定8、最大{MAX_FRAMES})"}},
      handler=view_media, timeout=300, category="media", core=True)
+_add("read_pdf", "PDF を読む。文字を取り出し、スキャンなら (または as_image=true で) ページを画像で見る。", ["path"],
+     {"path": S, "pages": {**S, "description": "例: 1-10 (既定)、3"}, "as_image": B},
+     handler=read_pdf, timeout=300, category="media", core=True)
 _add("process", "会話と切り離して動く長時間のコマンド (サーバー、ビルド) を管理する。", ["action"],
      {"action": {**S, "description": "start/list/status/logs/wait/stop"}, "id": S, "command": S, "cwd": S,
       "stream": {**S, "description": "out か err"}, "tail": {**I, "description": "返す行数"},
@@ -332,7 +377,7 @@ HINTS = {"list_dir": "ディレクトリ一覧", "web_search": "Web検索", "web
          "memory_search": "過去の作業や会話を探す", "memory_write": "知識を保存", "schedule": "定期・日時指定の実行",
          "notify": "通知を出す", "agent": "サブエージェントを並列実行", "mcp": "外部の MCP ツール",
          "skill": "手順書を読む", "task": "作業一覧",
-         "view_media": "画像・動画を直接見る", "process": "常駐コマンドの起動・停止・ログ",
+         "view_media": "画像・動画を直接見る", "read_pdf": "PDF を読む", "process": "常駐コマンドの起動・停止・ログ",
          "serve": "Webアプリの作成・起動・一覧・停止", "self_update": "自分のソースの検査・更新・再起動・巻き戻し"}
 _add("memory_search", "過去の会話、作業履歴 (Claude Code を含む)、保存した記憶を検索する。", ["query"],
      {"query": S, "limit": I}, handler=memory_tools.memory_search, timeout=180, category="memory")
