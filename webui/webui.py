@@ -167,7 +167,7 @@ class ResearchRun:
             return {"id": self.id, "goal": self.goal, "n": self.n, "mode": self.mode, "corpus": self.corpus, "status": self.status,
                     "seconds": round((self.finished or time.time()) - self.started, 1), "agents": list(self.agents.values()),
                     "facts": self.facts[-60:], "log": self.log[-40:], "stats": self.stats, "web": f,
-                    "evidence": self.res.ev.counts(), "tokens": self.res.tokens, "errors": self.res.errors[-5:],
+                    "evidence": self.res.ev.counts(), "rejected": self.res.rejected, "tokens": self.res.tokens, "errors": self.res.errors[-5:],
                     "report": self.report, "error": self.error}
 
 

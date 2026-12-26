@@ -95,3 +95,23 @@ What the numbers say:
 Not measured: "successful research per GPU-hour" beyond the column implied by the rows (3600 / seconds for runs that reach
 90 % coverage: 13.7 independent at 64 against 22.6 shared); a false-fact rate on real documents; a comparison against
 independent runs with different random seeds.
+
+## Live web run (one, not a measurement series)
+
+Goal: compare small modular reactor designs that reached a regulatory milestone by 2025 (6 researchers, KV share + dedupe,
+public web through DuckDuckGo/Bing and the pages themselves, robots.txt and 1 s per host observed). Report:
+`research-live-smr.md`. Results of the three live runs made while building it:
+
+| change | seconds | verified facts | pages fetched (unique content) | conflicts found |
+|---|---:|---:|---:|---:|
+| first version | 218 | 10 | 54 (32) | 0 |
+| quote rule, 6000-character pages | 332 | 11 | 72 (31) | 0 |
+| + "note right after reading", "2 rounds left" nudge | 459 | 68 | 57 (26) | 4 |
+
+The first two runs fetched pages and wrote almost nothing down (five researchers ran out of rounds with 0 notes); telling the
+researchers to note right after reading, and a nudge two rounds before the end, changed that. In the last run
+about 45 % of the fetches were pages with content already seen (`dup_content` 32 of 57): different URLs, same text
+(Wikipedia mobile/desktop and mirrors), which the researchers are told are not independent sources. The report is not
+trustworthy as it stands: it lists designs that are not SMRs (Hualong One, APR-1400, flagged as such in one row) and gets a
+developer wrong; every row is backed by a verified quote, but the model chose what to note and how to read it. The live
+numbers are one run each on a changing web: not comparable with the fixed-corpus table.
