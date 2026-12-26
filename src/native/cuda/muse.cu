@@ -636,6 +636,14 @@ template <int FMT> void launch_qm(const uint8_t * W, size_t rb, const float * x,
     else if (T == 1) { if (big) launch_mvw<FMT, 1, 1>(W, rb, xa, T, cols, rows, y); else launch_mv<FMT, 1, 1>(W, rb, xa, T, cols, rows, y); }
     else if (T == 2) { if (big) launch_mvw<FMT, 2, 1>(W, rb, xa, T, cols, rows, y); else launch_mv<FMT, 2, 1>(W, rb, xa, T, cols, rows, y); }
     else if (T <= 4) { if (big) launch_mvw<FMT, 4, 1>(W, rb, xa, T, cols, rows, y); else launch_mv<FMT, 4, 1>(W, rb, xa, T, cols, rows, y); }
+    else if ((FMT == F_IQ3S || FMT == F_Q6K) && rows >= 4096 && !getenv("HOUSHO_IQ3_GEMM")) {
+        // 5..16 tokens, IQ3_S (the FFN matrices of many layers in UD-IQ4_XS) and Q6_K (the output matrix, 58 instead of 101 us): the Tensor Core kernel has rows / 64 blocks (104 for
+        // 6656 rows, fewer than an RTX 4090 has SMs) and 4 of its 8 warps idle in the multiply, so it reached 18 % of the
+        // memory bandwidth (Nsight Compute). A warp per row with dp4a on the int8 activations, as for 1 to 4 tokens, streams
+        // the weights at full speed.
+        if (T <= 8) launch_mvw<FMT, 8, 1>(W, rb, xa, T, cols, rows, y);
+        else launch_mvw<FMT, 16, 1>(W, rb, xa, T, cols, rows, y);
+    }
     else if (rows >= 1024 && rows % 64 == 0) launch_gm<FMT, 16>(W, rb, x, T, cols, rows, y);   // 5..16 tokens: Tensor Cores
     else if (T <= 8) launch_mv<FMT, 8, 1>(W, rb, xa, T, cols, rows, y);                         // k, v (256 rows)
     else launch_mv<FMT, 16, 1>(W, rb, xa, T, cols, rows, y);
@@ -707,6 +715,108 @@ __global__ void k_rmsnorm_add(const float * x, const float * w, int dim, float e
     __syncthreads();
     const float r = rsqrtf(red[0] / (float) dim + eps);
     for (int i = threadIdx.x; i < dim; i += blockDim.x) res[base + i] += x[base + i] * r * w[i];
+}
+
+// Row-in-registers RMS norms for a hidden size of 256 * PER (RTX 4090 tuning). The element-to-thread mapping and the order
+// of the sums are those of k_rmsnorm / k_rmsnorm_add, so the results are bit for bit the same; what changes is that all
+// PER loads of a thread are issued before the first use (the old loop was latency-bound at 6 to 11 us per call for 26 KB)
+// and that the row is read once.
+template <int PER>
+__device__ __forceinline__ float block_sumsq_256(const float (&v)[PER]) {
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) s += v[j] * v[j];
+    __shared__ float red[8];
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < 8 ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (threadIdx.x == 0) red[0] = s;
+    }
+    __syncthreads();
+    const float r = red[0];
+    __syncthreads();   // red is reused by the next call in the same kernel
+    return r;
+}
+
+template <int PER>
+__global__ void __launch_bounds__(256) k_rmsnorm_r(const float * x, const float * w, float eps, float * out) {
+    constexpr int dim = 256 * PER;
+    const size_t base = (size_t) blockIdx.x * dim;
+    float v[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) v[j] = x[base + threadIdx.x + 256 * j];
+    const float r = rsqrtf(block_sumsq_256<PER>(v) / (float) dim + eps);
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        out[base + i] = v[j] * r * (w ? w[i] : 1.f);
+    }
+}
+
+// res += rmsnorm(x) * w1; then out = rmsnorm(res) * w2 (the post-norm residual add followed by the next pre-norm, one pass)
+template <int PER>
+__global__ void __launch_bounds__(256) k_add_norm_r(const float * x, const float * w1, float eps1, float * res, const float * w2, float eps2, float * out) {
+    constexpr int dim = 256 * PER;
+    const size_t base = (size_t) blockIdx.x * dim;
+    float v[PER], u[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) v[j] = x[base + threadIdx.x + 256 * j], u[j] = res[base + threadIdx.x + 256 * j];
+    const float r1 = rsqrtf(block_sumsq_256<PER>(v) / (float) dim + eps1);
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        u[j] += v[j] * r1 * w1[i];
+        res[base + i] = u[j];
+    }
+    const float r2 = rsqrtf(block_sumsq_256<PER>(u) / (float) dim + eps2);
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        out[base + i] = u[j] * r2 * w2[i];
+    }
+}
+
+// res += rmsnorm(x) * w
+template <int PER>
+__global__ void __launch_bounds__(256) k_rmsnorm_add_r(const float * x, const float * w, float eps, float * res) {
+    constexpr int dim = 256 * PER;
+    const size_t base = (size_t) blockIdx.x * dim;
+    float v[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) v[j] = x[base + threadIdx.x + 256 * j];
+    const float r = rsqrtf(block_sumsq_256<PER>(v) / (float) dim + eps);
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        res[base + i] += v[j] * r * w[i];
+    }
+}
+
+// The per-head norms of the queries and the keys in one launch: blocks [0, nq) are query heads, the rest key heads.
+__global__ void k_rmsnorm_qk(float * q, const float * wq, int nq, float * k, const float * wk, int dim, float eps) {
+    const bool isq = blockIdx.x < nq;
+    float * x = isq ? q + (size_t) blockIdx.x * dim : k + (size_t) (blockIdx.x - nq) * dim;
+    const float * w = isq ? wq : wk;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float v = x[i];
+        s += v * v;
+    }
+    __shared__ float red[32];
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (threadIdx.x == 0) red[0] = s;
+    }
+    __syncthreads();
+    const float r = rsqrtf(red[0] / (float) dim + eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) x[i] = x[i] * r * w[i];
 }
 
 // RoPE of the "normal" kind (adjacent pairs) on [T][heads][128]; inv_freq[p] = base^(-2p/128)
@@ -791,6 +901,92 @@ __global__ void k_attn_part(const float * __restrict__ q, KvPoolDev pool, const 
         }
         dst[2 + threadIdx.x] = A;
         if (threadIdx.x == 0) dst[0] = M, dst[1] = L;
+    }
+}
+
+// Attention for G query heads of one key/value head at once (RTX 4090 tuning). The old kernel gave every query head its own
+// block, so the 16 heads that share a key/value head each read the same K and V again, and with 16 sequences and
+// parts == 1 only 4 warps per block walked up to 3,000 positions one after the other. Here a block of 16 warps splits the
+// positions, each K/V row is loaded once for the G heads (their dot products and softmax updates are independent, so they
+// also hide each other's shuffle latency), and the next row is loaded while the current one is processed.
+template <int G>
+__global__ void __launch_bounds__(512) k_attn_part_g(const float * __restrict__ q, KvPoolDev pool, const int * slots, const int * pos, int layer, int n_head, int n_head_kv, int window, float scale, int parts, float * part) {
+    constexpr int HD = 128, NW = 16;
+    const int t = blockIdx.y, sp = blockIdx.z;
+    const int h0 = blockIdx.x * G;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kvh = h0 / (n_head / n_head_kv);
+    const int kvw = n_head_kv * HD;
+    const int p_end = pos[t];
+    const int lo = window > 0 ? max(0, p_end - window + 1) : 0;
+    const int n = p_end - lo + 1;
+    const int per = (n + parts - 1) / parts;
+    const int p0 = lo + sp * per, p1 = min(p_end + 1, p0 + per);
+    const int slot = slots[t];
+    float4 qv[G];
+    float m[G], l[G], a[G][4];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        qv[g] = *(const float4 *) (q + ((size_t) t * n_head + h0 + g) * HD + lane * 4);
+        m[g] = -INFINITY, l[g] = 0.f, a[g][0] = a[g][1] = a[g][2] = a[g][3] = 0.f;
+    }
+    auto row_of = [&](int p) {
+        const int page = pool.table[(size_t) slot * pool.max_pages_per_seq + p / pool.page_len];
+        return ((size_t) page * pool.n_attn + layer) * pool.page_len + p % pool.page_len;
+    };
+    uint2 kr = make_uint2(0, 0), vr = make_uint2(0, 0);
+    int p = p0 + warp;
+    if (p < p1) {
+        const size_t row = row_of(p);
+        kr = *(const uint2 *) ((const __half *) pool.k + row * kvw + kvh * HD + lane * 4);
+        vr = *(const uint2 *) ((const __half *) pool.v + row * kvw + kvh * HD + lane * 4);
+    }
+    for (; p < p1; p += NW) {
+        const uint2 kc = kr, vc = vr;
+        if (p + NW < p1) {   // the next row is in flight while this one is processed
+            const size_t row = row_of(p + NW);
+            kr = *(const uint2 *) ((const __half *) pool.k + row * kvw + kvh * HD + lane * 4);
+            vr = *(const uint2 *) ((const __half *) pool.v + row * kvw + kvh * HD + lane * 4);
+        }
+        const float2 k01 = __half22float2(*(const __half2 *) &kc.x), k23 = __half22float2(*(const __half2 *) &kc.y);
+        const float2 v01 = __half22float2(*(const __half2 *) &vc.x), v23 = __half22float2(*(const __half2 *) &vc.y);
+        float s[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) s[g] = qv[g].x * k01.x + qv[g].y * k01.y + qv[g].z * k23.x + qv[g].w * k23.y;
+#pragma unroll
+        for (int o = 16; o; o >>= 1)
+#pragma unroll
+            for (int g = 0; g < G; ++g) s[g] += __shfl_xor_sync(0xffffffffu, s[g], o);
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float sc = s[g] * scale;
+            const float mn = fmaxf(m[g], sc);
+            const float al = __expf(m[g] - mn), wv = __expf(sc - mn);
+            a[g][0] = a[g][0] * al + wv * v01.x, a[g][1] = a[g][1] * al + wv * v01.y, a[g][2] = a[g][2] * al + wv * v23.x, a[g][3] = a[g][3] * al + wv * v23.y;
+            l[g] = l[g] * al + wv;
+            m[g] = mn;
+        }
+    }
+    __shared__ float sm[NW][G], sl[NW][G], sa[NW][G][HD];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (lane == 0) sm[warp][g] = m[g], sl[warp][g] = l[g];
+        sa[warp][g][lane * 4] = a[g][0], sa[warp][g][lane * 4 + 1] = a[g][1], sa[warp][g][lane * 4 + 2] = a[g][2], sa[warp][g][lane * 4 + 3] = a[g][3];
+    }
+    __syncthreads();
+    if (threadIdx.x < G * HD) {
+        const int g = threadIdx.x / HD, d = threadIdx.x % HD;
+        float M = -INFINITY;
+        for (int w = 0; w < NW; ++w) M = fmaxf(M, sm[w][g]);
+        float L = 0.f, A = 0.f;
+        for (int w = 0; w < NW; ++w) {
+            const float e = sm[w][g] == -INFINITY ? 0.f : __expf(sm[w][g] - M);
+            L += e * sl[w][g];
+            A += e * sa[w][g][d];
+        }
+        float * dst = part + (((size_t) t * n_head + h0 + g) * parts + sp) * (HD + 2);
+        dst[2 + d] = A;
+        if (d == 0) dst[0] = M, dst[1] = L;
     }
 }
 
@@ -1059,10 +1255,19 @@ void MuseGpu::decode(const std::vector<int32_t> & tokens, const std::vector<int>
         k_ext_embd<<<T, 256>>>(d_ext_, D, d_res_);
         ext_rows_.clear();
     }
-    k_rmsnorm<<<T, 256>>>(d_res_, nullptr, D, c_.eps, d_res_);   // the embedding is normalized without a weight
+    // Hidden size 6656 = 256 * 26: norms with the row in registers and the post-norm add fused with the next norm (bit for
+    // bit the same results as the generic kernels, which stay for other sizes and with HOUSHO_NORM_OLD set).
+    constexpr int NP = 26;
+    static const bool norm_old = getenv("HOUSHO_NORM_OLD") != nullptr;
+    const bool fast_norm = !norm_old && D == 256 * NP;
+    auto norm_to = [&](const float * x, const float * w, float * out) {
+        if (fast_norm) k_rmsnorm_r<NP><<<T, 256>>>(x, w, c_.eps, out);
+        else k_rmsnorm<<<T, 256>>>(x, w, D, c_.eps, out);
+    };
+    norm_to(d_res_, nullptr, d_res_);   // the embedding is normalized without a weight
     for (int il = 0; il < c_.n_layer; ++il) {
         const Layer & L = layers_[il];
-        k_rmsnorm<<<T, 256>>>(d_res_, L.attn_norm, D, c_.eps, d_xn_);
+        if (il == 0 || !fast_norm) norm_to(d_res_, L.attn_norm, d_xn_);   // later layers: done by the previous layer's fused add + norm
         tick("norm");
         const QAct xa = quant(d_xn_, D, T);
         qmm(L.q.d, L.q.type, L.q.rows, L.q.cols, d_xn_, xa, T, d_q_);
@@ -1073,8 +1278,12 @@ void MuseGpu::decode(const std::vector<int32_t> & tokens, const std::vector<int>
         tick("qmm v");
         qmm(L.gate.d, L.gate.type, L.gate.rows, L.gate.cols, d_xn_, xa, T, d_gate_);
         tick("qmm attn_gate");
-        k_rmsnorm<<<T * c_.n_head, 128>>>(d_q_, L.q_norm, c_.head_dim, c_.eps, d_q_);
-        k_rmsnorm<<<T * c_.n_head_kv, 128>>>(d_k_, L.k_norm, c_.head_dim, c_.eps, d_k_);
+        if (norm_old) {
+            k_rmsnorm<<<T * c_.n_head, 128>>>(d_q_, L.q_norm, c_.head_dim, c_.eps, d_q_);
+            k_rmsnorm<<<T * c_.n_head_kv, 128>>>(d_k_, L.k_norm, c_.head_dim, c_.eps, d_k_);
+        } else {
+            k_rmsnorm_qk<<<T * (c_.n_head + c_.n_head_kv), 128>>>(d_q_, L.q_norm, T * c_.n_head, d_k_, L.k_norm, c_.head_dim, c_.eps);
+        }
         if (L.swa) {
             k_rope<<<T, 256>>>(d_q_, c_.n_head, c_.head_dim, d_pos_);
             k_rope<<<T, 256>>>(d_k_, c_.n_head_kv, c_.head_dim, d_pos_);
@@ -1087,7 +1296,12 @@ void MuseGpu::decode(const std::vector<int32_t> & tokens, const std::vector<int>
             const int visible = win > 0 ? std::min(win, max_pos + 1) : max_pos + 1;
             int parts = std::max(1, std::min({16, (int) (256 / ((size_t) T * c_.n_head)), visible / 64}));
             parts = std::max(parts, 1);
-            k_attn_part<<<dim3(c_.n_head, T, parts), 128>>>(d_q_, pool, d_slots_, d_pos_, il, c_.n_head, c_.n_head_kv, win, 1.0f / sqrtf((float) c_.head_dim), parts, d_part_);
+            constexpr int AG = 4;   // query heads per block; they share one key/value head
+            static const bool attn_old = getenv("HOUSHO_ATTN_OLD") != nullptr;
+            if (!attn_old && c_.n_head % AG == 0 && (c_.n_head / c_.n_head_kv) % AG == 0)
+                k_attn_part_g<AG><<<dim3(c_.n_head / AG, T, parts), 512>>>(d_q_, pool, d_slots_, d_pos_, il, c_.n_head, c_.n_head_kv, win, 1.0f / sqrtf((float) c_.head_dim), parts, d_part_);
+            else
+                k_attn_part<<<dim3(c_.n_head, T, parts), 128>>>(d_q_, pool, d_slots_, d_pos_, il, c_.n_head, c_.n_head_kv, win, 1.0f / sqrtf((float) c_.head_dim), parts, d_part_);
             k_attn_merge<<<dim3(c_.n_head, T), 128>>>(d_part_, parts, c_.n_head, d_attn_);
         }
         tick("attention");
@@ -1095,8 +1309,12 @@ void MuseGpu::decode(const std::vector<int32_t> & tokens, const std::vector<int>
         tick("gate mul");
         qmm(L.o.d, L.o.type, L.o.rows, L.o.cols, d_attn_, quant(d_attn_, qw, T), T, d_tmp_);
         tick("qmm o");
-        k_rmsnorm_add<<<T, 256>>>(d_tmp_, L.post_attn_norm, D, c_.post_eps, d_res_);
-        k_rmsnorm<<<T, 256>>>(d_res_, L.ffn_norm, D, c_.eps, d_xn_);
+        if (fast_norm) {
+            k_add_norm_r<NP><<<T, 256>>>(d_tmp_, L.post_attn_norm, c_.post_eps, d_res_, L.ffn_norm, c_.eps, d_xn_);
+        } else {
+            k_rmsnorm_add<<<T, 256>>>(d_tmp_, L.post_attn_norm, D, c_.post_eps, d_res_);
+            k_rmsnorm<<<T, 256>>>(d_res_, L.ffn_norm, D, c_.eps, d_xn_);
+        }
         tick("post-attn norm+ffn norm");
         const QAct xb = quant(d_xn_, D, T);
         qmm(L.ffn_gate.d, L.ffn_gate.type, L.ffn_gate.rows, L.ffn_gate.cols, d_xn_, xb, T, d_ffg_);
@@ -1107,7 +1325,9 @@ void MuseGpu::decode(const std::vector<int32_t> & tokens, const std::vector<int>
         tick("silu");
         qmm(L.ffn_down.d, L.ffn_down.type, L.ffn_down.rows, L.ffn_down.cols, d_ffg_, quant(d_ffg_, c_.n_ff, T), T, d_tmp_);
         tick("qmm ffn_down");
-        k_rmsnorm_add<<<T, 256>>>(d_tmp_, L.post_ffn_norm, D, c_.post_eps, d_res_);
+        if (fast_norm && il + 1 < c_.n_layer) k_add_norm_r<NP><<<T, 256>>>(d_tmp_, L.post_ffn_norm, c_.post_eps, d_res_, layers_[il + 1].attn_norm, c_.eps, d_xn_);
+        else if (fast_norm) k_rmsnorm_add_r<NP><<<T, 256>>>(d_tmp_, L.post_ffn_norm, c_.post_eps, d_res_);
+        else k_rmsnorm_add<<<T, 256>>>(d_tmp_, L.post_ffn_norm, D, c_.post_eps, d_res_);
     }
     if (n_out > 0) {
         ck(cudaMemcpyAsync(d_want_, out_rows.data(), (size_t) n_out * 4, cudaMemcpyHostToDevice, 0), "upload");

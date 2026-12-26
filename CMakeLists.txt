@@ -37,9 +37,9 @@ if(CMAKE_CUDA_COMPILER)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
 
-  # Muse Glimmer 1.5 on the GPU (sm_80, sm_86)
+  # Muse Glimmer 1.5 on the GPU (sm_80, sm_86, sm_89)
   add_library(housho_muse_cuda STATIC src/native/cuda/muse.cu src/native/cuda/vision.cu src/native/cuda/kv.cu)
-  set_target_properties(housho_muse_cuda PROPERTIES CUDA_ARCHITECTURES "80;86;120" CUDA_STANDARD 17)
+  set_target_properties(housho_muse_cuda PROPERTIES CUDA_ARCHITECTURES "80;86;89;120" CUDA_STANDARD 17)
   target_link_libraries(housho_muse_cuda PUBLIC housho_native CUDA::cudart)
   add_executable(native_vision_check tests/native_vision_check.cpp)
   target_link_libraries(native_vision_check housho_muse_cuda)
@@ -47,6 +47,8 @@ if(CMAKE_CUDA_COMPILER)
   target_link_libraries(native_muse_check housho_muse_cuda)
   add_executable(native_muse_bench tests/native_muse_bench.cpp)
   target_link_libraries(native_muse_bench housho_muse_cuda)
+  add_executable(native_muse_profile tests/native_muse_profile.cpp)
+  target_link_libraries(native_muse_profile housho_muse_cuda)
 
   # The agent runtime: scheduler, memory, agents and the Engine on MuseGpu
   add_library(housho_rt_native STATIC
