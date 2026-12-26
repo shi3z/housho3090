@@ -110,6 +110,10 @@ class ResearchRun:
         self.agents, self.facts, self.log, self.stats = {}, [], [], {}
         self.report, self.error = "", ""
         self.housho = research.Housho(port)
+        try:
+            self.base = self.housho.stats()
+        except Exception:
+            self.base = {}
         if corpus:
             import research_bench
             docs, self.truth, missions = research_bench.make_corpus(24)
@@ -155,7 +159,9 @@ class ResearchRun:
                     self.stats = {"gpu_util": s["gpu_util"], "gpu_mem_mib": round(s["gpu_process_used"] / 2**20) if s["gpu_process_used"] > 1e6 else s["gpu_process_used"],
                                   "kv_logical": s["cells_logical"], "kv_unique": s["cells_unique"],
                                   "kv_shared": round(1 - s["cells_unique"] / s["cells_logical"], 3) if s["cells_logical"] else 0,
-                                  "decode_tokens": s["decode_tokens"], "prefill_tokens": s["prefill_tokens"], "cached_tokens": s["cached_tokens"],
+                                  "decode_tokens": s["decode_tokens"] - self.base.get("decode_tokens", 0),
+                                  "prefill_tokens": s["prefill_tokens"] - self.base.get("prefill_tokens", 0),
+                                  "cached_tokens": s["cached_tokens"] - self.base.get("cached_tokens", 0),
                                   "live_contexts": s["live_contexts"]}
             except Exception:
                 pass

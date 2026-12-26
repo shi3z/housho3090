@@ -32,8 +32,8 @@ function draw(s) {
     gauge("KV共有率", Math.round((st.kv_shared || 0) * 100) + "%", st.kv_shared || 0),
     gauge("GPU使用率", (st.gpu_util ?? 0) + "%", (st.gpu_util || 0) / 100),
     gauge("GPUメモリ", ((st.gpu_mem_mib || 0) / 1024).toFixed(1) + " GiB", (st.gpu_mem_mib || 0) / 24576),
-    gauge("生成トークン", (st.decode_tokens ?? tk.gen ?? 0).toLocaleString()),
-    gauge("Prefill / 再利用", `${(tk.prompt || 0).toLocaleString()} / ${(tk.cached || 0).toLocaleString()}`),
+    gauge("生成トークン", (st.decode_tokens ?? 0).toLocaleString()),
+    gauge("Prefill評価 / KV共有で省略", `${(st.prefill_tokens || 0).toLocaleString()} / ${(st.cached_tokens || 0).toLocaleString()}`),
     gauge("Web要求 → 実通信", `${req} → ${net}`, req ? 1 - net / req : 0),
     gauge("コンテンツ重複", String(w.dup_content || 0)),
     gauge("検証済み事実", `${ev.facts || 0} (確認済み ${ev.confirmed || 0}, 矛盾 ${ev.conflicts || 0})`));
