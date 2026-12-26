@@ -115,3 +115,9 @@ about 45 % of the fetches were pages with content already seen (`dup_content` 32
 trustworthy as it stands: it lists designs that are not SMRs (Hualong One, APR-1400, flagged as such in one row) and gets a
 developer wrong; every row is backed by a verified quote, but the model chose what to note and how to read it. The live
 numbers are one run each on a changing web: not comparable with the fixed-corpus table.
+
+Fourth live run (writer told to separate subjects that do not meet the goal's criteria and to write "not found" instead
+of filling cells): 533 s, 61 verified facts, 73 fetches (27 distinct contents), 2 conflicts. Report in
+`research-live-smr.md`: the main table now holds only NuScale US600/US460 and SMART-150, other designs are listed under
+"Excluded (outside the goal)", and unknown cells say "not found". The report still carries claims I cannot vouch for
+(for example SMART's licence years): its facts are quotes of the fetched pages, and a page can be wrong or misread.

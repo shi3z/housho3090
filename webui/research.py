@@ -696,7 +696,10 @@ class Research:
         digest = "\n".join(lines[:600])
         msg = [{"role": "user", "content":
                 "Write the final report as Markdown with a short summary, a table or list of the findings and a "
-                "'Conflicts and open questions' section. Cite every claim with its [n] source number. Use only these "
+                "'Conflicts and open questions' section. First decide, for every subject in the facts, whether it satisfies "
+                "the goal's own criteria (for example the type or size of item asked for): put only those in the main table and "
+                "list the others under 'Excluded (outside the goal)' with the reason. Never fill a cell from memory: write "
+                "'not found' when no fact states it. Cite every claim with its [n] source number. Use only these "
                 f"verified facts.\n\nFacts (subject | attribute | value | source):\n{digest}\n\nConflicting values: "
                 + (json.dumps(conflicts[:30]) if conflicts else "none")}]
         try:
