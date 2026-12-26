@@ -27,6 +27,13 @@ Differences from the Mac version: the server holds 3 conversations at a time (`a
 pool; the notification tool uses `notify-send`; the `serve` tool (apps behind `tailscale serve`) needs
 `sudo tailscale set --operator=$USER` once; no UCE/search experiments.
 
+## Attachments
+
+The composer has 📎 (also drag and drop, and paste): images, PDFs and text files up to 40 MB. They are saved under
+`~/.museagent/uploads/` and the agent gets their paths; it reads images with `view_media`, PDFs with `read_pdf` (text first;
+a scanned PDF, or `as_image=true`, is shown page by page to the vision model) and text with `read_file`. Needs
+`pip install --user pypdfium2 pillow`.
+
 ## Self-update
 
 The agent can change its own source (`webui/`) and swap in the new version: it edits the files, runs

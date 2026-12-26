@@ -1,0 +1,23 @@
+:root { color-scheme: light dark; --bd: #8884; --mut: #888; --ac: #2f6fed; }
+body { font: 14px/1.5 system-ui, sans-serif; margin: 0; padding: 0 16px 40px; max-width: 1400px; margin-inline: auto; }
+header { display: flex; align-items: baseline; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--bd); }
+header h1 { font-size: 18px; margin: 0; } header a { color: var(--ac); text-decoration: none; }
+form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 12px 0; }
+textarea { flex: 1 1 100%; font: inherit; padding: 8px; border: 1px solid var(--bd); border-radius: 6px; background: transparent; color: inherit; }
+input, select { font: inherit; padding: 4px 6px; background: transparent; color: inherit; border: 1px solid var(--bd); border-radius: 6px; }
+input[type=number] { width: 4em; }
+button { font: inherit; padding: 6px 14px; border: 1px solid var(--bd); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+button.primary { background: var(--ac); color: #fff; border-color: var(--ac); }
+#error { color: #d33; min-height: 1em; }
+#gauges { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin: 8px 0 16px; }
+.g { border: 1px solid var(--bd); border-radius: 8px; padding: 8px 10px; }
+.g b { display: block; font-size: 20px; } .g span { color: var(--mut); font-size: 12px; }
+.bar { height: 5px; background: var(--bd); border-radius: 3px; margin-top: 4px; } .bar i { display: block; height: 100%; background: var(--ac); border-radius: 3px; }
+.cols { display: grid; grid-template-columns: 3fr 2fr; gap: 20px; } @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+h2 { font-size: 15px; margin: 12px 0 6px; } small { color: var(--mut); font-weight: normal; }
+table { width: 100%; border-collapse: collapse; } th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--bd); vertical-align: top; }
+td.url { max-width: 28em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--mut); font-size: 12px; }
+.st-thinking { color: var(--ac); } .st-waiting { color: #c80; } .st-done { color: #2a8; } .st-failed { color: #d33; }
+ul { list-style: none; padding: 0; margin: 0; max-height: 280px; overflow: auto; font-size: 13px; }
+li { padding: 2px 0; border-bottom: 1px dotted var(--bd); } li em { color: var(--mut); font-style: normal; }
+pre#report { white-space: pre-wrap; border: 1px solid var(--bd); border-radius: 8px; padding: 12px; }

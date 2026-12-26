@@ -47,6 +47,7 @@ except ImportError:
 HERE = os.path.dirname(os.path.realpath(__file__))
 STATE_DIR = os.path.expanduser("~/.museagent")
 
+RESEARCH_SEQS = 32  # 並列リサーチの文脈 (KV は共有プールなので、数だけで VRAM は増えない)
 SEQS = 3  # 同時に推論できる会話の数 (housho-serve --seqs)
 MAX_ROUNDS_NONINTERACTIVE = 100
 MAX_EMPTY_RETRIES = 3
@@ -164,7 +165,7 @@ class Server:
         log_path = os.path.join(STATE_DIR, "server.log")
         # 1台の GPU で同時に走らせるのは SEQS 本まで。KV は全体で1つのプールを共有する (HOUSHO_NATIVE_KV_GIB)
         cmd = [exe, "--model", gguf, "--host", "127.0.0.1", "--port", str(self.port),
-               "--seqs", str(SEQS), "--ctx-per-seq", str(self.context), "--snapshots", "8",
+               "--seqs", str(SEQS + 8 + RESEARCH_SEQS), "--ctx-per-seq", str(self.context), "--snapshots", "8",
                "--data", os.path.join(STATE_DIR, "serve-data")]
         env = {**os.environ, "HOUSHO_NATIVE_KV_GIB": os.environ.get("HOUSHO_NATIVE_KV_GIB", "4")}
         print(c("90", f"  推論サーバーを起動中... (ログ: {log_path})"), flush=True)

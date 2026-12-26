@@ -10,6 +10,7 @@
 <aside id="sidebar">
   <div class="brand">museagent<small id="model"></small></div>
   <button id="new" class="primary">＋ 新しいタスク</button>
+  <a href="/research" class="navlink">並列リサーチ</a>
   <ul id="tasks"></ul>
   <button id="settings" hidden>システムプロンプト</button>
 </aside>
@@ -36,9 +37,12 @@
       <label>思考量 <select id="effort"><option>low</option><option selected>medium</option><option>high</option><option>xhigh</option></select></label>
       <label>コマンド実行 <select id="mode"><option value="auto">自動で許可</option><option value="default">毎回確認</option></select></label>
     </div>
+    <div id="attachments"></div>
     <div class="row">
+      <button type="button" id="attach" title="画像・PDF・テキストを添付 (ドラッグ&ドロップ、貼り付けも可)">📎</button>
+      <input type="file" id="file" multiple hidden accept="image/*,.pdf,.txt,.md,.csv,.tsv,.json,.log,.py,.js,.html,.yaml,.yml">
       <textarea id="prompt" rows="2"></textarea>
-      <button class="primary">送信</button>
+      <button class="primary" id="send">送信</button>
     </div>
     <div id="error" role="alert"></div>
   </form>

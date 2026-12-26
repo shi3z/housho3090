@@ -34,11 +34,15 @@ import selfmod
 import browser
 import toolkit
 import claude_tasks
+import research
 
 STATIC_DIR = os.path.join(agent.HERE, "web")
 TASK_DIR = os.path.join(agent.STATE_DIR, "web")
 PROMPT_FILE = os.path.join(agent.STATE_DIR, "system_prompt.txt")
-STATIC = {"/": ("index.html", "text/html"),
+STATIC = {"/research": ("research.html", "text/html"),
+          "/research.js": ("research.js", "text/javascript"),
+          "/research.css": ("research.css", "text/css"),
+          "/": ("index.html", "text/html"),
           "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css")}
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -62,6 +66,118 @@ def save_system_prompt(text):
 def ui_version():
     """画面のファイルが変わったら、開いたままのタブに読み直させる"""
     return max(os.path.getmtime(os.path.join(STATIC_DIR, name)) for name, _ in STATIC.values())
+
+
+UPLOAD_DIR = os.path.join(agent.STATE_DIR, "uploads")
+UPLOAD_MAX = 40 * 1024 * 1024
+UPLOAD_EXT = {*toolkit.IMAGE_EXT, ".pdf", ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".py", ".js", ".html", ".yaml", ".yml"}
+
+
+def save_upload(body):
+    """添付ファイルを保存して、エージェントが読めるパスを返す。名前は安全な文字だけにする"""
+    import base64
+    import binascii
+    name = os.path.basename(str(body.get("name", ""))).strip()
+    name = re.sub(r"[^\w.\-() ]", "_", name)[:120].lstrip(".") or "file"
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in UPLOAD_EXT:
+        raise ValueError(f"対応していない形式です ({ext or '拡張子なし'})。画像、PDF、テキスト系を添付できます")
+    try:
+        data = base64.b64decode(body.get("data", ""), validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("ファイルの内容が不正です")
+    if not data or len(data) > UPLOAD_MAX:
+        raise ValueError(f"ファイルは 1 バイト以上 {UPLOAD_MAX // 2**20} MB 以下にしてください")
+    if ext == ".pdf" and not data.startswith(b"%PDF"):
+        raise ValueError("PDF ではありません")
+    folder = os.path.join(UPLOAD_DIR, uuid.uuid4().hex[:12])
+    os.makedirs(folder, mode=0o700)
+    path = os.path.join(folder, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    kind = "image" if ext in toolkit.IMAGE_EXT else "pdf" if ext == ".pdf" else "text"
+    return {"path": path, "name": name, "kind": kind, "size": len(data)}
+
+
+class ResearchRun:
+    """One Parallel Research run: the orchestrator on a thread and what the page shows about it."""
+
+    def __init__(self, goal, n, mode, corpus, port):
+        self.id = uuid.uuid4().hex[:10]
+        self.goal, self.n, self.mode, self.corpus = goal, n, mode, corpus
+        self.lock = threading.Lock()
+        self.status, self.started, self.finished = "running", time.time(), None
+        self.agents, self.facts, self.log, self.stats = {}, [], [], {}
+        self.report, self.error = "", ""
+        self.housho = research.Housho(port)
+        try:
+            self.base = self.housho.stats()
+        except Exception:
+            self.base = {}
+        if corpus:
+            import research_bench
+            docs, self.truth, missions = research_bench.make_corpus(24)
+            idx = docs["https://spacearchive.example/index"]
+            web = research.CorpusWeb(docs, latency=1.0)
+            bg = research.web_block("https://spacearchive.example/index", idx["title"], idx["text"], 6000)
+            self.goal = goal or research_bench.goal_for(24)
+        else:
+            web, bg = research.LiveWeb(), None
+        flags = {"kv": dict(kv_share=True, dedupe=False, shared=True), "kv+dedupe": dict(kv_share=True, dedupe=True, shared=True),
+                 "independent": dict(kv_share=False, dedupe=False, shared=False)}[mode]
+        self.res = research.Research(self.goal, self.housho, web, n=n, background=bg, emit=self.on_event,
+                                     max_agents=n * 2, **flags)
+        self.t = threading.Thread(target=self.run, daemon=True)
+        self.t.start()
+        threading.Thread(target=self.poll, daemon=True).start()
+
+    def on_event(self, kind, d):
+        with self.lock:
+            if kind == "agent":
+                self.agents[d["id"]] = {k: d[k] for k in ("id", "name", "status", "url", "facts", "rounds", "summary")}
+            elif kind == "fact":
+                self.facts.append(d)
+                del self.facts[:-300]
+            else:
+                self.log.append({"t": round(time.time() - self.started, 1), "kind": kind, **{k: v for k, v in d.items() if k != "tokens"}})
+
+    def run(self):
+        try:
+            self.res.run()
+            status = "stopped" if self.res.cancel.is_set() else "done"
+        except Exception as e:
+            self.error, status = str(e), "error"
+        with self.lock:
+            self.report = self.res.report
+            self.status, self.finished = status, time.time()
+
+    def poll(self):
+        while self.status == "running":
+            try:
+                s = self.housho.stats()
+                with self.lock:
+                    self.stats = {"gpu_util": s["gpu_util"], "gpu_mem_mib": round(s["gpu_process_used"] / 2**20) if s["gpu_process_used"] > 1e6 else s["gpu_process_used"],
+                                  "kv_logical": s["cells_logical"], "kv_unique": s["cells_unique"],
+                                  "kv_shared": round(1 - s["cells_unique"] / s["cells_logical"], 3) if s["cells_logical"] else 0,
+                                  "decode_tokens": s["decode_tokens"] - self.base.get("decode_tokens", 0),
+                                  "prefill_tokens": s["prefill_tokens"] - self.base.get("prefill_tokens", 0),
+                                  "cached_tokens": s["cached_tokens"] - self.base.get("cached_tokens", 0),
+                                  "live_contexts": s["live_contexts"]}
+            except Exception:
+                pass
+            time.sleep(1)
+
+    def state(self):
+        f = self.res.fetcher.stat
+        with self.lock:
+            return {"id": self.id, "goal": self.goal, "n": self.n, "mode": self.mode, "corpus": self.corpus, "status": self.status,
+                    "seconds": round((self.finished or time.time()) - self.started, 1), "agents": list(self.agents.values()),
+                    "facts": self.facts[-60:], "log": self.log[-40:], "stats": self.stats, "web": f,
+                    "evidence": self.res.ev.counts(), "rejected": self.res.rejected, "tokens": self.res.tokens, "errors": self.res.errors[-5:],
+                    "report": self.report, "error": self.error}
+
+
+RUNS = {}
 
 
 class WebPermissions(agent.Permissions):
@@ -593,6 +709,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "image/jpeg")
             except OSError:
                 return self._send(404, {"error": "画像がありません"})
+        if url.path == "/api/research":
+            return self._send(200, [{"id": r.id, "goal": r.goal[:100], "status": r.status, "n": r.n, "mode": r.mode} for r in RUNS.values()])
+        m = re.fullmatch(r"/api/research/(\w+)", url.path)
+        if m:
+            run = RUNS.get(m[1])
+            return self._send(200, run.state()) if run else self._send(404, {"error": "not found"})
         if url.path == "/api/activity":
             return self._send(200, self.app.activity(parse_qs(url.query)))
         if url.path == "/api/settings":
@@ -675,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "forbidden"})
         try:
             length = int(self.headers.get("Content-Length", 0))
-            if not 0 <= length <= 1_000_000:
+            if not 0 <= length <= (UPLOAD_MAX * 4 // 3 + 4096 if self.path == "/api/upload" else 1_000_000):
                 raise ValueError("リクエストが大きすぎます")
             raw = self.rfile.read(length) or b"{}"
             if self.path.startswith("/api/uce/") and self.app.uce:
@@ -686,6 +808,24 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(text, str) or len(text) > 500_000:
                     raise ValueError("システムプロンプトは50万文字以内の文字列にしてください")
                 save_system_prompt(text)
+                return self._send(200, {"ok": True})
+            if self.path == "/api/upload":
+                return self._send(200, save_upload(body))
+            if self.path == "/api/research":
+                n, mode = int(body.get("n", 8)), body.get("mode", "kv+dedupe")
+                goal = str(body.get("goal", "")).strip()
+                if not 1 <= n <= 24 or mode not in ("kv", "kv+dedupe", "independent"):
+                    raise ValueError("n は 1〜24、mode は kv / kv+dedupe / independent")
+                if not goal and not body.get("corpus"):
+                    raise ValueError("調査目的が空です")
+                if any(r.status == "running" for r in RUNS.values()):
+                    raise ValueError("調査が実行中です。終わってから始めてください")
+                run = ResearchRun(goal, n, mode, bool(body.get("corpus")), self.app.inference.port)
+                RUNS[run.id] = run
+                return self._send(200, {"id": run.id})
+            m = re.fullmatch(r"/api/research/(\w+)/stop", self.path)
+            if m and m[1] in RUNS:
+                RUNS[m[1]].res.cancel.set()
                 return self._send(200, {"ok": True})
             if self.path == "/api/tasks":
                 prompt = str(body.get("prompt", "")).strip()

@@ -22,7 +22,8 @@ OK = os.path.join(STATE, "ok")                  # 新しい版が起動できた
 RESULT = os.path.join(STATE, "result.json")
 UNIT = "housho-webui"
 GOOD = "webui-good"
-WATCH_SECONDS = 240                             # 新しい版が ok を書くまで待つ上限 (モデルの読み込みを含む)
+SETTLE_SECONDS = int(os.environ.get("SELFMOD_SETTLE_SECONDS", 20))
+WATCH_SECONDS = int(os.environ.get("SELFMOD_WATCH_SECONDS", 240))                             # 新しい版が ok を書くまで待つ上限 (モデルの読み込みを含む)
 GIT_ENV = {"GIT_AUTHOR_NAME": "museagent", "GIT_COMMITTER_NAME": "museagent",
            "GIT_AUTHOR_EMAIL": "museagent@localhost", "GIT_COMMITTER_EMAIL": "museagent@localhost"}
 
@@ -70,7 +71,7 @@ def check(build=False):
         ok &= not r.returncode
     if ok:
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "tests/test_toolkit.py",
-                            "tests/test_extras.py"], cwd=HERE, capture_output=True, text=True, timeout=240)
+                            "tests/test_extras.py", "tests/test_research.py"], cwd=HERE, capture_output=True, text=True, timeout=240)
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "出力なし"
         out.append("テスト: " + ("OK " if not r.returncode else "失敗 ") + last)
         if r.returncode:
@@ -131,6 +132,8 @@ def apply(message, task_id=None, build=False, note=""):
         json.dump({"task": task_id, "new": new, "prev": prev, "message": message, "note": note,
                    "time": time.time(), "committed": committed}, f)
     subprocess.run(["systemd-run", "--user", "--collect", f"--unit=housho-selfmod-{int(time.time())}",
+                    *(["-E", f"SELFMOD_WATCH_SECONDS={os.environ['SELFMOD_WATCH_SECONDS']}"]
+                      if "SELFMOD_WATCH_SECONDS" in os.environ else []),
                     sys.executable, os.path.join(HERE, "selfmod.py"), "watch"],
                    check=True, capture_output=True)
     return (f"{report}\n更新を {new} としてコミットした (戻し先 {prev})。数秒後にこのサーバーが再起動する。"
@@ -222,6 +225,7 @@ def on_start(app, port, token=None):
                 break  # 401 など。応答はある
             except OSError:
                 time.sleep(1)
+        time.sleep(SETTLE_SECONDS)   # up for good: a version that dies right after it started listening is not ok
         os.makedirs(STATE, exist_ok=True)
         open(OK, "w").write(head())
         git("tag", "-f", GOOD, "HEAD", check=False)
