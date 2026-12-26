@@ -22,6 +22,27 @@ Measured with `native_muse_bench` (greedy, sequences forked from one prompt; raw
 
 Greedy output is identical to llama.cpp on a 14-token and a 2939-token prompt. Details: [docs/MUSE.md](docs/MUSE.md).
 
+## Benchmark: RTX PRO 6000 Blackwell Max-Q (96 GB, sm_120) with the same model
+
+Same `native_muse_bench`, built with `CUDA_ARCHITECTURES 80;86;120`, CUDA 13.0; two runs agree within 2 %. Raw output
+and the llama.cpp comparison in [docs/muse-bench-rtxpro6000.txt](docs/muse-bench-rtxpro6000.txt). Run with the cooperation
+of ZETA Inc. (see [Acknowledgements](#acknowledgements)).
+
+| prompt tokens | 128 | 512 | 2048 | 3000 |
+|---|---|---|---|---|
+| RTX 3090, tok/s | 681 | 783 | 623 | 566 |
+| RTX PRO 6000, tok/s | **1198** | **1795** | **1411** | **1292** |
+
+| sequences (decode) | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| total tok/s, context 512 | 56.1 | 99.9 | 151.3 | 210.6 | 389.4 |
+| total tok/s, context 3000 | 51.6 | 86.7 | 120.9 | 156.5 | 294.6 |
+
+On this GPU llama.cpp (`237d044`, flash attention) is faster: prompt 512 tokens 3679 tok/s, decode 1 sequence
+80.2 tok/s, 16 sequences 959 tok/s (`llama-batched-bench`, independent prompts rather than forks). One-sequence
+decode takes 17.8 ms against a bandwidth bound of about 8.7 ms (llama.cpp 12.5 ms). The kernels are tuned for the 3090;
+`MUSE_PROF=1` shows norms at 19 % of a one-sequence step and `qmm attn_gate` growing 8x from 1 to 8 sequences.
+
 > **This tree now runs Muse Glimmer 1.5 30B on an RTX 3090.** See [docs/MUSE.md](docs/MUSE.md). The text below and many
 > documents under `docs/` describe the earlier Qwen3.8 Flash Next engine on an A100; that engine was removed.
 
@@ -241,3 +262,8 @@ python3 scripts/summarize_harbor_job.py results/official_benchmarks/terminal_ben
 ## Parallel Web Research
 Many research agents on one GPU with shared KV and deduplicated web access: see [docs/RESEARCH.md](docs/RESEARCH.md)
 (Web UI page `/research`, benchmark on the RTX 3090).
+
+## Acknowledgements
+
+The RTX PRO 6000 Blackwell benchmark above was made possible with the cooperation of ZETA Inc. (ZETA株式会社).
+We thank them for their support.
